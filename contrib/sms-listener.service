@@ -1,0 +1,14 @@
+[Unit]
+Description=Listen for new SIM SMS from ModemManager (instant notify)
+After=ModemManager.service dbus.service
+
+[Service]
+Type=simple
+ExecStart=/bin/bash -c 'gdbus monitor --system --dest org.freedesktop.ModemManager1 \
+  | grep --line-buffered -E "InterfacesAdded.*/SMS/" \
+  | while read -r _; do sleep 3; %h/.local/bin/sms --check; done'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

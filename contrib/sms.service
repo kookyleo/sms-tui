@@ -1,0 +1,6 @@
+[Unit]
+Description=Check SIM for new operator messages
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sms --check

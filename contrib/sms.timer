@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll SIM for new operator messages
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
