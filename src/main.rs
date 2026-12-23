@@ -242,6 +242,7 @@ struct App {
     status: String,
     quit: bool,
     newest_first: bool,           // conversation sort: newest on top by default
+    toast_at: std::time::Instant, // when the current status toast was shown
 }
 
 /// Message indices in display order (newest first when `newest_first`).
@@ -254,6 +255,11 @@ impl App {
         self.threads = load_threads();
         self.ti = self.ti.min(self.threads.len().saturating_sub(1));
         self.mi = 0;
+    }
+    /// Show a status toast (auto-dismissed after a few seconds).
+    fn toast(&mut self, s: impl Into<String>) {
+        self.status = s.into();
+        self.toast_at = std::time::Instant::now();
     }
     /// Refetch from the modem but keep the current selection (by number / msg id).
     fn reload_preserving(&mut self) {
@@ -463,6 +469,7 @@ fn do_popup_send(app: &mut App) {
                 Some((n, t)) if !t.trim().is_empty() => (n.to_string(), t.trim().to_string()),
                 _ => {
                     app.status = "usage: <number> <text>".into();
+                    app.toast_at = std::time::Instant::now();
                     return;
                 }
             }
@@ -471,10 +478,11 @@ fn do_popup_send(app: &mut App) {
     };
     if text.is_empty() {
         app.status = "empty message, cancelled".into();
+        app.toast_at = std::time::Instant::now();
     } else {
         match send(&number, &text) {
-            Ok(s) => app.status = s,
-            Err(e) => app.status = format!("✗ {e}"),
+            Ok(s) => { app.status = s; app.toast_at = std::time::Instant::now(); }
+            Err(e) => { app.status = format!("✗ {e}"); app.toast_at = std::time::Instant::now(); }
         }
         app.reload();
     }
@@ -503,6 +511,7 @@ fn run_tui() -> std::io::Result<()> {
         status: String::new(),
         quit: false,
         newest_first: true,
+        toast_at: std::time::Instant::now(),
     };
     app.reload();
 
@@ -511,6 +520,10 @@ fn run_tui() -> std::io::Result<()> {
 
     while !app.quit {
         terminal.draw(|f| draw(f, &mut app))?;
+        // auto-dismiss status toast after 3s
+        if !app.status.is_empty() && app.toast_at.elapsed() >= std::time::Duration::from_secs(3) {
+            app.status.clear();
+        }
         // periodic refresh so new SMS show up without an action
         if app.popup == Popup::None && last_fetch.elapsed() >= Duration::from_secs(15) {
             app.reload_preserving();
@@ -552,8 +565,10 @@ fn run_tui() -> std::io::Result<()> {
                         }
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('r')) | (KeyModifiers::NONE, KeyCode::F(5)) => {
+                        app.toast("↻ refreshing…");
+                        terminal.draw(|f| draw(f, &mut app))?;
                         app.reload_preserving();
-                        app.status = "refreshed".into();
+                        app.toast(format!("✓ refreshed · {} conversations", app.threads.len()));
                         last_fetch = Instant::now();
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
@@ -567,8 +582,10 @@ fn run_tui() -> std::io::Result<()> {
                                 let mp = modem_path();
                                 if mm_ok(&["-m", &mp, "--messaging-delete-sms", &id.to_string()]) {
                                     app.status = format!("deleted SMS #{id}");
+                                    app.toast_at = std::time::Instant::now();
                                 } else {
                                     app.status = format!("delete failed #{id}");
+                                    app.toast_at = std::time::Instant::now();
                                 }
                                 app.reload();
                             }
