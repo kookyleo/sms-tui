@@ -235,12 +235,18 @@ enum Popup {
 struct App {
     threads: Vec<Thread>,
     ti: usize,                    // selected thread
-    mi: usize,                    // selected message in conversation
+    mi: usize,                    // selected message in conversation (display order)
     focus: Focus,
     popup: Popup,
     input: String,
     status: String,
     quit: bool,
+    newest_first: bool,           // conversation sort: newest on top by default
+}
+
+/// Message indices in display order (newest first when `newest_first`).
+fn view_order(len: usize, newest_first: bool) -> Vec<usize> {
+    if newest_first { (0..len).rev().collect() } else { (0..len).collect() }
 }
 
 impl App {
@@ -261,7 +267,10 @@ fn help_text(app: &App) -> String {
     let common = "Up/Down select · Tab switch pane · q quit";
     match app.focus {
         Focus::Threads => format!("{common} · Enter/r reply · Ctrl-N new"),
-        Focus::Conversation => format!("{common} · Enter/r reply · Ctrl-D delete msg"),
+        Focus::Conversation => {
+            let order = if app.newest_first { "s chronological" } else { "s newest first" };
+            format!("{common} · Enter/r reply · Ctrl-D delete msg · {order}")
+        }
     }
 }
 
@@ -338,7 +347,8 @@ fn draw(f: &mut Frame, app: &mut App) {
         .unwrap_or(" (no messages) ".into());
     let mut lines: Vec<Line> = Vec::new();
     if let Some(t) = app.thread() {
-        for (i, m) in t.messages.iter().enumerate() {
+        for (i, &vo) in view_order(t.messages.len(), app.newest_first).iter().enumerate() {
+            let m = &t.messages[vo];
             let sel = app.focus == Focus::Conversation && i == app.mi;
             let (body_color, name) = if m.sent {
                 (Color::Green, "→ you")
@@ -468,6 +478,7 @@ fn run_tui() -> std::io::Result<()> {
         input: String::new(),
         status: String::new(),
         quit: false,
+        newest_first: true,
     };
     app.reload();
 
@@ -503,9 +514,18 @@ fn run_tui() -> std::io::Result<()> {
                         app.popup = Popup::New;
                         app.input.clear();
                     }
+                    (KeyModifiers::NONE, KeyCode::Char('s')) => {
+                        if app.focus == Focus::Conversation {
+                            app.newest_first = !app.newest_first;
+                        }
+                    }
                     (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
                         if app.focus == Focus::Conversation {
-                            if let Some(m) = app.thread().and_then(|t| t.messages.get(app.mi)) {
+                            if let Some(m) = app.thread().and_then(|t| {
+                                view_order(t.messages.len(), app.newest_first)
+                                    .get(app.mi)
+                                    .and_then(|&vo| t.messages.get(vo))
+                            }) {
                                 let id = m.id;
                                 let mp = modem_path();
                                 if mm_ok(&["-m", &mp, "--messaging-delete-sms", &id.to_string()]) {
