@@ -162,11 +162,14 @@ pub enum ModalState {
         error: Option<String>,
     },
     ConfirmDelete {
-        id: u32,
+        id: i64,
         number: String,
         ts: String,
         snippet: String,
         sent: bool,
+    },
+    Help {
+        scroll: u16,
     },
 }
 
@@ -207,6 +210,8 @@ pub struct FrameHits {
     pub msg_action_hits: HitMap<MsgAction>,
     pub hint_hits: HitMap<KeyCode>,
     pub modal_hits: HitMap<KeyCode>,
+    pub modal_popup: Option<Rect>,
+    pub modal_max_scroll: u16,
     pub thread_page: usize,
     pub msg_page: usize,
 }
@@ -215,9 +220,10 @@ pub struct FrameHits {
 pub struct App {
     pub threads: Vec<Thread>,
     pub modem: Option<String>,
+    pub drain_enabled: bool,
     pub ti: usize,
     pub mi: usize,
-    last_msg_by_thread: HashMap<String, u32>,
+    last_msg_by_thread: HashMap<String, i64>,
     pub focus: Focus,
     pub modal: Option<ModalState>,
     pub toast: Option<Toast>,
@@ -240,9 +246,11 @@ pub struct App {
 impl App {
     pub fn new(backend: Arc<dyn SmsBackend>) -> Self {
         let now = Instant::now();
+        let drain_enabled = backend.drain_enabled();
         Self {
             threads: Vec::new(),
             modem: None,
+            drain_enabled,
             ti: 0,
             mi: 0,
             last_msg_by_thread: HashMap::new(),
@@ -266,8 +274,24 @@ impl App {
         }
     }
 
-    /// Kick off the initial non-blocking load so the first frame renders immediately.
+    /// Load local SQLite history immediately (when supported) so frame 1 is
+    /// instant, then kick off the initial non-blocking modem sync + drain.
     pub fn start_initial_load(&mut self) {
+        if let Some(local_res) = self.worker.backend().load_local() {
+            match local_res {
+                Ok(loaded) => {
+                    self.apply_loaded(loaded);
+                    self.dirty = true;
+                }
+                Err(err) => {
+                    self.show_toast(
+                        ToastKind::Error,
+                        format!("✗ local DB load failed: {err}"),
+                        Instant::now(),
+                    );
+                }
+            }
+        }
         if self.worker.request_refresh(false, true) {
             self.last_spinner_at = Instant::now();
             self.dirty = true;
@@ -295,7 +319,7 @@ impl App {
     }
 
     /// Currently selected message storage id, if any.
-    pub fn selected_msg_id(&self) -> Option<u32> {
+    pub fn selected_msg_id(&self) -> Option<i64> {
         self.selected_msg().map(|m| m.id)
     }
 
@@ -319,7 +343,7 @@ impl App {
             };
             return Some((label, true));
         }
-        if self.worker.refresh_is_initial() {
+        if self.worker.refresh_is_initial() && self.threads.is_empty() {
             return Some((format!("{spin} Loading messages…"), true));
         }
         if self.worker.refresh_is_manual() {
@@ -363,37 +387,53 @@ impl App {
                 } => {
                     self.last_fetch = now;
                     match result {
-                        Ok(loaded) => {
-                            let partial = loaded.failed_fetches;
-                            let count = if fresh {
-                                self.apply_loaded(loaded);
-                                self.threads.len()
-                            } else {
-                                self.has_loaded = true;
-                                self.threads.len()
-                            };
-                            if manual {
-                                if partial > 0 {
-                                    self.show_toast(
-                                        ToastKind::Warn,
-                                        format!("! refreshed · {count} conversations ({partial} failed)"),
-                                        now,
-                                    );
-                                } else {
-                                    self.show_toast(
-                                        ToastKind::Ok,
-                                        format!("✓ refreshed · {count} conversations"),
-                                        now,
-                                    );
+                                Ok(loaded) => {
+                                    let partial = loaded.failed_fetches;
+                                    let drained = loaded.sync_stats.as_ref().map_or(0, |s| s.drained);
+                                    let drain_failures = loaded
+                                        .sync_stats
+                                        .as_ref()
+                                        .map_or(0, |s| s.drain_failures);
+                                    let store_failures = loaded
+                                        .sync_stats
+                                        .as_ref()
+                                        .map_or(0, |s| s.store_failures);
+                                    let issues = partial + drain_failures + store_failures;
+                                    let count = if fresh {
+                                        self.apply_loaded(loaded);
+                                        self.threads.len()
+                                    } else {
+                                        self.has_loaded = true;
+                                        self.threads.len()
+                                    };
+                                    if manual {
+                                        if issues > 0 {
+                                            self.show_toast(
+                                                ToastKind::Warn,
+                                                format!("! refreshed · {count} conversations ({issues} failed)"),
+                                                now,
+                                            );
+                                        } else if drained > 0 {
+                                            self.show_toast(
+                                                ToastKind::Ok,
+                                                format!("✓ refreshed · {count} conversations (drained {drained})"),
+                                                now,
+                                            );
+                                        } else {
+                                            self.show_toast(
+                                                ToastKind::Ok,
+                                                format!("✓ refreshed · {count} conversations"),
+                                                now,
+                                            );
+                                        }
+                                    } else if initial && issues > 0 {
+                                        self.show_toast(
+                                            ToastKind::Warn,
+                                            format!("! loaded · {count} conversations ({issues} failed)"),
+                                            now,
+                                        );
+                                    }
                                 }
-                            } else if initial && partial > 0 {
-                                self.show_toast(
-                                    ToastKind::Warn,
-                                    format!("! loaded · {count} conversations ({partial} failed)"),
-                                    now,
-                                );
-                            }
-                        }
                         Err(err) => {
                             self.has_loaded = true;
                             if manual || initial {
@@ -503,7 +543,10 @@ impl App {
         let prev_msg_id = self.selected_msg_id();
 
         sort_threads(&mut loaded.threads, self.threads_newest_first);
-        self.modem = Some(loaded.modem);
+        if !loaded.modem.is_empty() {
+            self.modem = Some(loaded.modem);
+        }
+        self.drain_enabled = loaded.drain_enabled;
         self.threads = loaded.threads;
         self.has_loaded = true;
 
@@ -532,7 +575,7 @@ impl App {
         }
     }
 
-    fn restore_msg_selection(&mut self, preferred_id: Option<u32>) {
+    fn restore_msg_selection(&mut self, preferred_id: Option<i64>) {
         let Some(t) = self.threads.get(self.ti) else {
             self.mi = 0;
             return;
@@ -629,6 +672,9 @@ impl App {
             (KeyModifiers::CONTROL, KeyCode::Char('n')) => self.open_new_modal(),
             (KeyModifiers::CONTROL, KeyCode::Char('r')) | (KeyModifiers::NONE, KeyCode::F(5)) => {
                 self.request_refresh(true);
+            }
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('?')) => {
+                self.open_help_modal();
             }
             (KeyModifiers::NONE, KeyCode::Char('s')) => {
                 self.toggle_sort();
@@ -747,6 +793,11 @@ impl App {
         self.dirty = true;
     }
 
+    fn open_help_modal(&mut self) {
+        self.modal = Some(ModalState::Help { scroll: 0 });
+        self.dirty = true;
+    }
+
     fn open_delete_modal(&mut self) {
         let Some(m) = self.selected_msg() else {
             return;
@@ -775,6 +826,42 @@ impl App {
         }
 
         match &mut modal {
+            ModalState::Help { scroll } => {
+                let max_scroll = self.frame.modal_max_scroll;
+                match (k.modifiers, k.code) {
+                    (KeyModifiers::NONE, KeyCode::Esc | KeyCode::Char('q'))
+                    | (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('?')) => {
+                        self.dirty = true;
+                        return;
+                    }
+                    (KeyModifiers::NONE, KeyCode::Down | KeyCode::Char('j')) => {
+                        *scroll = scroll.saturating_add(1).min(max_scroll);
+                        self.dirty = true;
+                    }
+                    (KeyModifiers::NONE, KeyCode::Up | KeyCode::Char('k')) => {
+                        *scroll = scroll.saturating_sub(1);
+                        self.dirty = true;
+                    }
+                    (KeyModifiers::NONE, KeyCode::PageDown) => {
+                        *scroll = scroll.saturating_add(8).min(max_scroll);
+                        self.dirty = true;
+                    }
+                    (KeyModifiers::NONE, KeyCode::PageUp) => {
+                        *scroll = scroll.saturating_sub(8);
+                        self.dirty = true;
+                    }
+                    (KeyModifiers::NONE, KeyCode::Home | KeyCode::Char('g')) => {
+                        *scroll = 0;
+                        self.dirty = true;
+                    }
+                    (KeyModifiers::NONE, KeyCode::End)
+                    | (KeyModifiers::SHIFT, KeyCode::Char('G')) => {
+                        *scroll = max_scroll;
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
             ModalState::ConfirmDelete { id, .. } => match k.code {
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     self.dirty = true;
@@ -982,12 +1069,30 @@ impl App {
 
     /// Handle a terminal mouse event using pane-clamped selection and click targets.
     pub fn handle_mouse(&mut self, m: MouseEvent, now: Instant) {
-        if self.modal.is_some() {
+        if let Some(modal) = &self.modal {
             self.selection.clear();
-            if matches!(m.kind, MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
-                if let Some(code) = self.frame.modal_hits.at(m.column, m.row) {
-                    self.handle_modal_key(KeyEvent::new(code, KeyModifiers::NONE), now);
+            let is_help = matches!(modal, ModalState::Help { .. });
+            match m.kind {
+                MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                    if let Some(code) = self.frame.modal_hits.at(m.column, m.row) {
+                        self.handle_modal_key(KeyEvent::new(code, KeyModifiers::NONE), now);
+                    } else if is_help
+                        && self
+                            .frame
+                            .modal_popup
+                            .is_some_and(|r| !r.contains(ratatui::layout::Position::new(m.column, m.row)))
+                    {
+                        self.modal = None;
+                        self.dirty = true;
+                    }
                 }
+                MouseEventKind::ScrollUp if is_help => {
+                    self.handle_modal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), now);
+                }
+                MouseEventKind::ScrollDown if is_help => {
+                    self.handle_modal_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), now);
+                }
+                _ => {}
             }
             return;
         }
@@ -1151,7 +1256,7 @@ mod tests {
         loads: Mutex<usize>,
         loads_cv: Condvar,
         send_calls: Mutex<Vec<(String, String)>>,
-        delete_calls: Mutex<Vec<u32>>,
+        delete_calls: Mutex<Vec<i64>>,
         threads: Mutex<Vec<Thread>>,
     }
 
@@ -1195,6 +1300,8 @@ mod tests {
                 threads,
                 modem: "/org/freedesktop/ModemManager1/Modem/0".into(),
                 failed_fetches: 0,
+                drain_enabled: true,
+                sync_stats: None,
             })
         }
 
@@ -1206,7 +1313,7 @@ mod tests {
             Ok(format!("Sent to {number} (SMS #99)"))
         }
 
-        fn delete(&self, id: u32) -> Result<(), String> {
+        fn delete(&self, id: i64) -> Result<(), String> {
             self.delete_calls.lock().unwrap().push(id);
             Ok(())
         }
@@ -1579,17 +1686,19 @@ mod tests {
             app.toast
         );
 
-        // 5. Clicking "s sort" in the bottom bar toggles conversation list sort order from either pane.
-        let (sx, sy) = app
+        // 5. Clicking "? help" in the bottom bar opens the Help modal; 'q' dismisses it without quitting.
+        let (hx, hy) = app
             .frame
             .hint_hits
             .iter()
-            .find(|(_, code)| *code == KeyCode::Char('s'))
+            .find(|(_, code)| *code == KeyCode::Char('?'))
             .map(|(r, _)| (r.x, r.y))
-            .expect("missing bottom bar 's sort' hit target");
-        let before = app.threads_newest_first;
-        app.handle_click(sx, sy, t0);
-        assert_eq!(app.threads_newest_first, !before);
+            .expect("missing bottom bar '? help' hit target");
+        app.handle_click(hx, hy, t0);
+        assert!(matches!(app.modal, Some(ModalState::Help { .. })));
+        app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE), t0);
+        assert!(app.modal.is_none());
+        assert!(!app.quit);
     }
 
     #[test]
@@ -1673,6 +1782,8 @@ mod tests {
                         all_ids: vec![1, 2, 10],
                         modem: "/org/freedesktop/ModemManager1/Modem/0".into(),
                         failed_fetches: 0,
+                        drain_enabled: true,
+                        sync_stats: None,
                     })
                 } else {
                     // Delete's follow-up reload returns immediately with 1 thread.
@@ -1681,13 +1792,15 @@ mod tests {
                         all_ids: vec![1, 2],
                         modem: "/org/freedesktop/ModemManager1/Modem/0".into(),
                         failed_fetches: 0,
+                        drain_enabled: true,
+                        sync_stats: None,
                     })
                 }
             }
             fn send(&self, _: &str, _: &str) -> Result<String, String> {
                 Ok("ok".into())
             }
-            fn delete(&self, _: u32) -> Result<(), String> {
+            fn delete(&self, _: i64) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -1788,5 +1901,171 @@ mod tests {
         assert!(app.modal.is_none());
         wait_until_idle(&mut app);
         assert_eq!(*backend.send_calls.lock().unwrap(), vec![("10086".into(), "hi".into())]);
+    }
+
+    #[test]
+    fn help_modal_toggles_dismisses_scrolls_and_allows_question_mark_in_inputs() {
+        let gate = Gate::closed();
+        gate.release();
+        let backend = MockBackend::with_threads(sample_threads(), gate);
+        let mut app = App::new(backend);
+        app.start_initial_load();
+        wait_until_idle(&mut app);
+        let t0 = Instant::now();
+
+        // Render on a short terminal so the Help modal has scrollable overflow.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 18)).unwrap();
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+
+        // Open with '?' (and SHIFT+'?'), dismiss with Esc, '?', 'q', click close, and click outside.
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        assert!(matches!(app.modal, Some(ModalState::Help { scroll: 0 })));
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+        assert!(app.frame.modal_max_scroll > 0);
+
+        // Scroll with j/k and mouse wheel.
+        app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), t0);
+        assert!(matches!(app.modal, Some(ModalState::Help { scroll: 1 })));
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE), t0);
+        assert!(matches!(app.modal, Some(ModalState::Help { scroll: 0 })));
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 40,
+                row: 8,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        assert!(matches!(app.modal, Some(ModalState::Help { scroll: 1 })));
+
+        // Dismiss with Esc.
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), t0);
+        assert!(app.modal.is_none());
+        assert!(!app.quit);
+
+        // Open with SHIFT+'?', dismiss with '?'.
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::SHIFT), t0);
+        assert!(matches!(app.modal, Some(ModalState::Help { .. })));
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        assert!(app.modal.is_none());
+
+        // Open again and dismiss with 'q' (must NOT quit).
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE), t0);
+        assert!(app.modal.is_none());
+        assert!(!app.quit);
+
+        // Click outside the popup to dismiss.
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+        let popup = app.frame.modal_popup.expect("help popup rect");
+        let outside_col = if popup.x > 0 { 0 } else { 79 };
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: outside_col,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        assert!(app.modal.is_none());
+
+        // Click footer "Esc/?/q close" inside Help modal to dismiss.
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+        let (close_rect, _) = app
+            .frame
+            .modal_hits
+            .iter()
+            .find(|(_, code)| *code == KeyCode::Esc)
+            .expect("missing Help modal close hit target");
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: close_rect.x,
+                row: close_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        assert!(app.modal.is_none());
+
+        // '?' inside Reply modal must type literal '?' instead of opening Help.
+        app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE), t0);
+        app.handle_key(key(KeyCode::Char('h'), KeyModifiers::NONE), t0);
+        app.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE), t0);
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::SHIFT), t0);
+        match &app.modal {
+            Some(ModalState::Reply { body, .. }) => assert_eq!(body.value, "hi?"),
+            other => panic!("expected Reply modal, got {other:?}"),
+        }
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), t0);
+
+        // '?' inside New SMS modal must type literal '?' in both To and Body.
+        app.handle_key(key(KeyCode::Char('n'), KeyModifiers::CONTROL), t0);
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), t0);
+        app.handle_key(key(KeyCode::Char('?'), KeyModifiers::NONE), t0);
+        match &app.modal {
+            Some(ModalState::New { to, body, .. }) => {
+                assert_eq!(to.value, "?");
+                assert_eq!(body.value, "?");
+            }
+            other => panic!("expected New modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn start_initial_load_populates_local_sqlite_history_immediately_while_sync_blocks() {
+        struct LocalPlusBlockedSync {
+            local: Vec<Thread>,
+            gate: Arc<Gate>,
+        }
+        impl SmsBackend for LocalPlusBlockedSync {
+            fn load_local(&self) -> Option<Result<LoadResult, String>> {
+                Some(Ok(LoadResult {
+                    all_ids: vec![1, 2, 10],
+                    threads: self.local.clone(),
+                    modem: String::new(),
+                    failed_fetches: 0,
+                    drain_enabled: true,
+                    sync_stats: None,
+                }))
+            }
+            fn load(&self) -> Result<LoadResult, String> {
+                self.gate.wait();
+                Ok(LoadResult {
+                    all_ids: vec![1, 2, 10],
+                    threads: self.local.clone(),
+                    modem: "/org/freedesktop/ModemManager1/Modem/0".into(),
+                    failed_fetches: 0,
+                    drain_enabled: true,
+                    sync_stats: None,
+                })
+            }
+            fn send(&self, _: &str, _: &str) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn delete(&self, _: i64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let gate = Gate::closed();
+        let backend = Arc::new(LocalPlusBlockedSync {
+            local: sample_threads(),
+            gate: Arc::clone(&gate),
+        });
+        let mut app = App::new(backend);
+        app.start_initial_load();
+        // Even while the background modem sync is blocked, local history is already visible.
+        assert!(app.has_loaded);
+        assert_eq!(app.threads.len(), 2);
+        assert!(app.activity_label().unwrap().0.contains("Syncing…"));
+        gate.release();
+        wait_until_idle(&mut app);
+        assert_eq!(app.modem.as_deref(), Some("/org/freedesktop/ModemManager1/Modem/0"));
     }
 }

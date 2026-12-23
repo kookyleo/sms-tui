@@ -69,11 +69,12 @@ pub fn hint_key(hint: &str) -> Option<KeyCode> {
     let token = hint.split_whitespace().next()?;
     match token {
         "Enter" | "Enter/y" | "y/Enter" => Some(KeyCode::Enter),
-        "Esc" => Some(KeyCode::Esc),
+        "Esc" | "Esc/?/q" => Some(KeyCode::Esc),
         "Tab" => Some(KeyCode::Tab),
         "F5" => Some(KeyCode::F(5)),
         "Ctrl-R" => Some(KeyCode::F(5)),
         "Ctrl-N" => Some(KeyCode::Char('n')),
+        "?" => Some(KeyCode::Char('?')),
         "s" => Some(KeyCode::Char('s')),
         "r" => Some(KeyCode::Char('r')),
         "y" => Some(KeyCode::Char('y')),
@@ -119,6 +120,8 @@ pub struct ModalCursor {
 /// Result of painting a dialog.
 pub struct PaintedModal {
     pub hits: HitMap<KeyCode>,
+    pub popup: Rect,
+    pub max_scroll: u16,
 }
 
 struct ModalLayout {
@@ -227,7 +230,11 @@ fn paint(
 ) -> PaintedModal {
     let bounds = bounds.intersection(f.area());
     if bounds.is_empty() {
-        return PaintedModal { hits: HitMap::new() };
+        return PaintedModal {
+            hits: HitMap::new(),
+            popup: Rect::default(),
+            max_scroll: 0,
+        };
     }
     let pal = UiPalette::current();
     let use_card = pal.is_256 && !palette::no_color();
@@ -293,7 +300,11 @@ fn paint(
     );
     let hits = wrapped_hint_hits(keys, &footer_rows[first..], hint_area);
 
-    PaintedModal { hits }
+    PaintedModal {
+        hits,
+        popup,
+        max_scroll,
+    }
 }
 
 fn rows(lines: &[Line<'_>]) -> u16 {

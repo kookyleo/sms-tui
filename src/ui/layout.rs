@@ -1,11 +1,13 @@
-//! Open two-column split renderer, scrolling panes, status bar, and dialogs.
+//! Open two-column split renderer, scrolling panes, unified footer, and dialogs.
 //!
 //! Layout follows SealCrypt's `chrome::split` conventions:
 //! - Borderless left (Conversations) and right (Thread) columns separated by a
 //!   1-column hairline vertical divider (`│`) that doubles as a scrollbar (`┃`).
 //! - Full-width bottom rule (`─`) with a `┴` junction below the divider.
-//! - Status / activity / toast row directly above the bottom rule.
-//! - Plain-text clickable key hints directly below the bottom rule.
+//! - Everything above the bottom rule is pure content (no colliding status row).
+//! - Unified footer below the bottom rule: essential clickable shortcuts on the
+//!   left, live status / toast / auto-refresh indicator on the right (wrapping
+//!   cleanly below the rule on narrow terminals).
 
 use crossterm::event::KeyCode;
 use ratatui::Frame;
@@ -46,31 +48,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         area.height,
     );
 
-    // Reserve footer bar rows (status + rule + 1-2 wrapped hint rows on normal screens).
-    let show_status_row = inner.height >= 8;
-    let hint_rows = if show_status_row {
-        measure_hint_rows(app, inner.width)
+    // Reserve bottom rule + unified footer area strictly below the rule.
+    // Everything above the rule is pure pane content.
+    let show_rule = inner.height >= 4;
+    let footer_plan = plan_footer(app, inner.width);
+    let max_footer_rows = if show_rule {
+        inner.height.saturating_sub(2).max(1)
     } else {
         1
     };
-    let footer_h = if show_status_row {
-        2 + hint_rows
-    } else if inner.height >= 4 {
-        2
-    } else {
-        1
-    };
-    let body = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(footer_h));
-    let status_area = show_status_row
-        .then(|| Rect::new(inner.x, body.bottom(), inner.width, 1));
-    let rule_area = (inner.height >= 4)
-        .then(|| Rect::new(area.x, inner.y + inner.height.saturating_sub(hint_rows + 1), area.width, 1));
-    let hints_area = Rect::new(
-        inner.x,
-        inner.y + inner.height.saturating_sub(hint_rows),
-        inner.width,
-        hint_rows,
-    );
+    let footer_h = (footer_plan.rows() as u16).min(max_footer_rows).max(1);
+    let reserved = if show_rule { 1 + footer_h } else { footer_h };
+    let body = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(reserved));
+    let rule_area = show_rule.then(|| Rect::new(area.x, body.bottom(), area.width, 1));
+    let footer_area = Rect::new(inner.x, body.bottom() + u16::from(show_rule), inner.width, footer_h);
 
     let mut divider_x: Option<u16> = None;
     let mut right_scroll_info: Option<(Rect, usize, usize)> = None;
@@ -101,18 +92,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let _ = right_scroll_info;
     }
 
-    if let Some(row) = status_area {
-        draw_status_row(f, app, row, &pal);
-    }
     if let Some(row) = rule_area {
         draw_bottom_rule(f, row, divider_x, &pal);
     }
-    if show_status_row || !draw_compact_status_or_hints(f, app, hints_area, &pal) {
-        frame_hits.hint_hits = draw_hints_bar(f, app, hints_area, &pal);
-    }
+    frame_hits.hint_hits = draw_unified_footer(f, &footer_plan, footer_area, &pal);
 
     if let Some(modal) = app.modal.clone() {
-        frame_hits.modal_hits = draw_modal_overlay(f, area, &modal, &pal);
+        let (hits, popup, max_scroll) = draw_modal_overlay(f, area, &modal, &pal);
+        frame_hits.modal_hits = hits;
+        frame_hits.modal_popup = popup;
+        frame_hits.modal_max_scroll = max_scroll;
     }
 
     app.selection.render_overlay(
@@ -490,7 +479,7 @@ fn draw_conversation_pane(
 
     let Some(t) = app.thread().cloned() else {
         let empty_text = if !app.has_loaded {
-            "Loading messages from ModemManager…"
+            "Loading messages…"
         } else {
             "Select or create a conversation (Ctrl-N)."
         };
@@ -805,64 +794,158 @@ fn pad_message_line(
     Line::from(spans)
 }
 
-fn draw_status_row(f: &mut Frame, app: &App, area: Rect, pal: &UiPalette) {
-    if area.is_empty() {
-        return;
+const FOOTER_SHORTCUTS: &str = "q quit · Ctrl-N new · Ctrl-R refresh · ? help";
+
+enum FooterPlan {
+    SingleRow {
+        shortcuts: String,
+        status_text: String,
+        status_kind: StatusKind,
+    },
+    Wrapped {
+        shortcut_rows: Vec<String>,
+        status_rows: Vec<String>,
+        status_kind: StatusKind,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum StatusKind {
+    Activity { prominent: bool },
+    Toast(ToastKind),
+    Idle,
+}
+
+impl FooterPlan {
+    fn rows(&self) -> usize {
+        match self {
+            FooterPlan::SingleRow { .. } => 1,
+            FooterPlan::Wrapped {
+                shortcut_rows,
+                status_rows,
+                ..
+            } => shortcut_rows.len() + status_rows.len(),
+        }
     }
-    let width = usize::from(area.width);
+}
 
-    // Left: live background activity takes priority, otherwise quiet app/modem label.
-    let (left_text, left_style) = if let Some((label, prominent)) = app.activity_label() {
-        let style = if prominent {
-            Style::default()
-                .fg(pal.accent_for(Color::Cyan))
-                .add_modifier(Modifier::BOLD)
-        } else {
+fn status_content(app: &App) -> (String, StatusKind) {
+    if let Some((label, prominent)) = app.activity_label() {
+        return (label, StatusKind::Activity { prominent });
+    }
+    if let Some(toast) = &app.toast {
+        return (format!(" {} ", toast.text), StatusKind::Toast(toast.kind));
+    }
+    let text = if !app.drain_enabled {
+        "no-drain · auto-refresh 15s".to_owned()
+    } else {
+        "auto-refresh 15s".to_owned()
+    };
+    (text, StatusKind::Idle)
+}
+
+fn status_style(kind: StatusKind, pal: &UiPalette) -> Style {
+    match kind {
+        StatusKind::Activity { prominent: true } => Style::default()
+            .fg(pal.accent_for(Color::Cyan))
+            .add_modifier(Modifier::BOLD),
+        StatusKind::Activity { prominent: false } | StatusKind::Idle => {
             Style::default().fg(pal.muted)
-        };
-        (label, style)
-    } else {
-        let modem_short = app
-            .modem
-            .as_deref()
-            .and_then(|p| p.rsplit('/').next())
-            .map(|id| format!("sms · modem {id}"))
-            .unwrap_or_else(|| "sms".to_owned());
-        (modem_short, Style::default().fg(pal.muted))
-    };
+        }
+        StatusKind::Toast(tk) => {
+            let (fg, bg) = match tk {
+                ToastKind::Ok => (pal.ok_fg, pal.ok_bg),
+                ToastKind::Warn => (pal.warn_fg, pal.warn_bg),
+                ToastKind::Error => (pal.fail_fg, pal.fail_bg),
+                ToastKind::Info => (pal.info_fg, pal.info_bg),
+            };
+            if pal.is_256 && !palette::no_color() {
+                Style::default().fg(fg).bg(bg)
+            } else {
+                Style::default().fg(fg).add_modifier(Modifier::BOLD)
+            }
+        }
+    }
+}
 
-    // Right: transient toast (auto-dismissed after 3s) or quiet interval info.
-    let (right_text, right_style) = if let Some(toast) = &app.toast {
-        let (fg, bg) = match toast.kind {
-            ToastKind::Ok => (pal.ok_fg, pal.ok_bg),
-            ToastKind::Warn => (pal.warn_fg, pal.warn_bg),
-            ToastKind::Error => (pal.fail_fg, pal.fail_bg),
-            ToastKind::Info => (pal.info_fg, pal.info_bg),
-        };
-        let s = if pal.is_256 && !palette::no_color() {
-            Style::default().fg(fg).bg(bg)
+fn wrap_hint_segments(hints: &str, max_width: usize) -> Vec<String> {
+    let max_w = max_width.max(1);
+    let sep_w = display_width(HINT_SEP);
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for raw in hints.split(HINT_SEP) {
+        let seg = raw.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let seg_w = display_width(seg);
+        if cur.is_empty() {
+            cur = if seg_w <= max_w {
+                seg.to_owned()
+            } else {
+                truncate_width(seg, max_w)
+            };
+            cur_w = display_width(&cur);
+        } else if cur_w + sep_w + seg_w <= max_w {
+            cur.push_str(HINT_SEP);
+            cur.push_str(seg);
+            cur_w += sep_w + seg_w;
         } else {
-            Style::default().fg(fg).add_modifier(Modifier::BOLD)
-        };
-        (format!(" {} ", toast.text), s)
-    } else {
-        ("auto-refresh 15s".to_owned(), Style::default().fg(pal.muted))
-    };
+            rows.push(std::mem::take(&mut cur));
+            cur = if seg_w <= max_w {
+                seg.to_owned()
+            } else {
+                truncate_width(seg, max_w)
+            };
+            cur_w = display_width(&cur);
+        }
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
 
-    let rw = display_width(&right_text).min(width);
-    let left_budget = width.saturating_sub(rw + usize::from(rw > 0));
-    let left_shown = truncate_width(&left_text, left_budget);
-    f.render_widget(
-        Line::styled(left_shown, left_style),
-        Rect::new(area.x, area.y, left_budget as u16, 1),
-    );
-    if rw > 0 {
-        let rx = area.right().saturating_sub(rw as u16);
-        let right_shown = truncate_width(&right_text, rw);
-        f.render_widget(
-            Line::styled(right_shown, right_style).alignment(Alignment::Right),
-            Rect::new(rx, area.y, rw as u16, 1),
-        );
+fn wrap_plain_text(text: &str, max_width: usize) -> Vec<String> {
+    let max_w = max_width.max(1) as u16;
+    wrap_lines(vec![Line::raw(text.to_owned())], max_w)
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect()
+}
+
+fn plan_footer(app: &App, width: u16) -> FooterPlan {
+    let full_w = usize::from(width);
+    let (status_text, status_kind) = status_content(app);
+    let min_gap = 2usize;
+    let sw = display_width(FOOTER_SHORTCUTS);
+    let rw = display_width(&status_text);
+
+    if sw + min_gap + rw <= full_w {
+        return FooterPlan::SingleRow {
+            shortcuts: FOOTER_SHORTCUTS.to_owned(),
+            status_text,
+            status_kind,
+        };
+    }
+
+    let shortcut_rows = wrap_hint_segments(FOOTER_SHORTCUTS, full_w);
+    let status_rows = wrap_plain_text(status_text.trim(), full_w)
+        .into_iter()
+        .map(|line| {
+            if matches!(status_kind, StatusKind::Toast(_)) && display_width(&line) + 2 <= full_w {
+                format!(" {line} ")
+            } else {
+                line
+            }
+        })
+        .collect();
+    FooterPlan::Wrapped {
+        shortcut_rows,
+        status_rows,
+        status_kind,
     }
 }
 
@@ -876,111 +959,79 @@ fn draw_bottom_rule(f: &mut Frame, row: Rect, divider_x: Option<u16>, pal: &UiPa
     }
 }
 
-fn draw_compact_status_or_hints(f: &mut Frame, app: &App, area: Rect, pal: &UiPalette) -> bool {
-    if let Some((label, _)) = app.activity_label() {
-        f.render_widget(
-            Line::styled(
-                truncate_width(&label, usize::from(area.width)),
-                Style::default().fg(pal.accent_for(Color::Cyan)),
-            ),
-            area,
-        );
-        return true;
-    }
-    if let Some(toast) = &app.toast {
-        let fg = match toast.kind {
-            ToastKind::Ok => pal.ok_fg,
-            ToastKind::Warn => pal.warn_fg,
-            ToastKind::Error => pal.fail_fg,
-            ToastKind::Info => pal.info_fg,
-        };
-        f.render_widget(
-            Line::styled(
-                truncate_width(&toast.text, usize::from(area.width)),
-                Style::default().fg(fg),
-            ),
-            area,
-        );
-        return true;
-    }
-    false
-}
-
-fn pane_hints(app: &App) -> (&'static str, &'static str) {
-    let pane = if app.threads_newest_first {
-        "↑/↓ select · Tab pane · s sort newest ▼ · Ctrl-N new · Ctrl-R refresh"
-    } else {
-        "↑/↓ select · Tab pane · s sort oldest ▲ · Ctrl-N new · Ctrl-R refresh"
-    };
-    ("q quit", pane)
-}
-
-fn measure_hint_rows(app: &App, width: u16) -> u16 {
-    let (global, pane) = pane_hints(app);
-    let full_w = usize::from(width);
-    if display_width(global) + 2 + display_width(pane) <= full_w {
-        1
-    } else {
-        2
-    }
-}
-
-fn draw_hints_bar(f: &mut Frame, app: &App, area: Rect, pal: &UiPalette) -> HitMap<KeyCode> {
+fn draw_unified_footer(
+    f: &mut Frame,
+    plan: &FooterPlan,
+    area: Rect,
+    pal: &UiPalette,
+) -> HitMap<KeyCode> {
     if area.is_empty() {
         return HitMap::new();
     }
-    let (global, pane) = pane_hints(app);
     let mut hits = HitMap::new();
-    let gw = display_width(global);
     let full_w = usize::from(area.width);
 
-    if area.height >= 2 && gw + 2 + display_width(pane) > full_w {
-        // Put global hint on row 0 and wrap pane hints cleanly below it (no silent truncation).
-        f.render_widget(
-            Line::from(hint_spans(global, pal)),
-            Rect::new(area.x, area.y, gw.min(full_w) as u16, 1),
-        );
-        let row1 = Rect::new(area.x, area.y + 1, area.width, 1);
-        let pane_shown = fit_hint_segments(pane, full_w);
-        if !pane_shown.is_empty() {
-            f.render_widget(Line::from(hint_spans(&pane_shown, pal)), row1);
+    match plan {
+        FooterPlan::SingleRow {
+            shortcuts,
+            status_text,
+            status_kind,
+        } => {
+            let sw = display_width(shortcuts).min(full_w);
+            let left_area = Rect::new(area.x, area.y, sw as u16, 1);
+            let shown = truncate_width(shortcuts, full_w);
+            f.render_widget(Line::from(hint_spans(&shown, pal)), left_area);
             hits.append(wrapped_hint_hits(
-                &pane_shown,
-                &[Line::raw(pane_shown.clone())],
-                row1,
+                FOOTER_SHORTCUTS,
+                &[Line::raw(shown)],
+                left_area,
             ));
+
+            let rw = display_width(status_text).min(full_w.saturating_sub(sw + 1));
+            if rw > 0 {
+                let rx = area.right().saturating_sub(rw as u16);
+                let style = status_style(*status_kind, pal);
+                f.render_widget(
+                    Line::styled(truncate_width(status_text, rw), style)
+                        .alignment(Alignment::Right),
+                    Rect::new(rx, area.y, rw as u16, 1),
+                );
+            }
         }
-        return hits;
-    }
+        FooterPlan::Wrapped {
+            shortcut_rows,
+            status_rows,
+            status_kind,
+        } => {
+            let style = status_style(*status_kind, pal);
+            let avail_rows = usize::from(area.height);
+            let status_keep = status_rows.len().min(avail_rows);
+            let shortcut_budget = avail_rows.saturating_sub(status_keep);
 
-    let min_gap = 2usize;
-    let avail_pane = full_w.saturating_sub(gw + min_gap);
-    let pane_shown = fit_hint_segments(pane, avail_pane);
-    let pw = display_width(&pane_shown);
-
-    f.render_widget(
-        Line::from(hint_spans(global, pal)),
-        Rect::new(area.x, area.y, gw.min(full_w) as u16, 1),
-    );
-    if !pane_shown.is_empty() {
-        let px = area.right().saturating_sub(pw as u16);
-        let p_area = Rect::new(px, area.y, pw as u16, 1);
-        f.render_widget(Line::from(hint_spans(&pane_shown, pal)), p_area);
-        hits.append(wrapped_hint_hits(
-            &pane_shown,
-            &[Line::raw(pane_shown.clone())],
-            p_area,
-        ));
+            let mut y = area.y;
+            for line in shortcut_rows.iter().take(shortcut_budget) {
+                let row_area = Rect::new(area.x, y, area.width, 1);
+                f.render_widget(Line::from(hint_spans(line, pal)), row_area);
+                hits.append(wrapped_hint_hits(
+                    FOOTER_SHORTCUTS,
+                    &[Line::raw(line.clone())],
+                    row_area,
+                ));
+                y += 1;
+            }
+            for line in status_rows.iter().take(area.bottom().saturating_sub(y) as usize) {
+                let lw = display_width(line).min(full_w) as u16;
+                let rx = area.right().saturating_sub(lw);
+                f.render_widget(
+                    Line::styled(truncate_width(line, usize::from(lw)), style)
+                        .alignment(Alignment::Right),
+                    Rect::new(rx, y, lw, 1),
+                );
+                y += 1;
+            }
+        }
     }
     hits
-}
-
-fn fit_hint_segments(hints: &str, max_width: usize) -> String {
-    let mut parts: Vec<&str> = hints.split(HINT_SEP).collect();
-    while !parts.is_empty() && display_width(&parts.join(HINT_SEP)) > max_width {
-        parts.pop();
-    }
-    parts.join(HINT_SEP)
 }
 
 fn render_input_line(
@@ -1025,12 +1076,112 @@ fn render_input_line(
     lines
 }
 
-fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPalette) -> HitMap<KeyCode> {
+fn build_help_lines(cw: u16, base: Style, muted: Style, accent: Style) -> Vec<Line<'static>> {
+    const GROUPS: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Global",
+            &[
+                ("Ctrl-N", "New SMS"),
+                ("Ctrl-R / F5", "Refresh & sync from modem"),
+                ("?", "Toggle this help dialog"),
+                ("q / Esc", "Quit (Esc clears selection / closes modal)"),
+                ("Ctrl-C", "Force quit"),
+            ],
+        ),
+        (
+            "Navigation",
+            &[
+                ("Tab / Shift-Tab", "Switch pane focus"),
+                ("←/→, h/l", "Focus conversations / messages"),
+                ("↑/↓, j/k", "Move selection"),
+                ("PgUp / PgDn", "Page up / down"),
+                ("Home/End, g/G", "Jump to top / bottom"),
+            ],
+        ),
+        (
+            "Conversations",
+            &[
+                ("s", "Toggle order: newest ▼ / oldest ▲"),
+                ("y", "Copy selected phone number"),
+                ("Enter / r", "Reply to selected conversation"),
+            ],
+        ),
+        (
+            "Message Actions",
+            &[
+                ("y", "Copy message body (or drag selection)"),
+                ("Enter / r", "Reply to conversation"),
+                ("Ctrl-D", "Delete selected message (with confirm)"),
+            ],
+        ),
+        (
+            "Modals / Compose",
+            &[
+                ("Tab / ↑ / ↓", "Switch To / Message field (New SMS)"),
+                ("Enter", "Send (or next field) / confirm delete"),
+                ("y / n", "Confirm / cancel delete"),
+                ("Ctrl-A / Ctrl-E", "Start / end of line"),
+                ("Ctrl-U / Ctrl-W", "Clear to start / delete prev word"),
+                ("←/→, Home/End", "Move cursor (Backspace/Del delete)"),
+                ("Esc", "Cancel / close modal"),
+            ],
+        ),
+        (
+            "Mouse",
+            &[
+                ("Click row/pane", "Focus and select item"),
+                ("Drag", "Select text in a pane (copy on release)"),
+                ("Wheel", "Scroll hovered pane (or help modal)"),
+                ("Click chip/hint", "Run copy, reply, delete, new, sync, help"),
+                ("Click outside", "Dismiss help modal"),
+            ],
+        ),
+    ];
+
+    let key_col = 18usize;
+    let use_columns = usize::from(cw) >= key_col + 16;
+    let heading_style = accent.add_modifier(Modifier::BOLD);
+    let key_style = accent.add_modifier(Modifier::BOLD);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (gi, (title, entries)) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::styled((*title).to_owned(), heading_style));
+        for &(keys, desc) in *entries {
+            if use_columns {
+                let pad = key_col.saturating_sub(display_width(keys));
+                lines.push(Line::from(vec![
+                    Span::styled("  ", muted),
+                    Span::styled(keys.to_owned(), key_style),
+                    Span::styled(" ".repeat(pad), muted),
+                    Span::styled(desc.to_owned(), base),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled(keys.to_owned(), key_style),
+                    Span::styled(" — ", muted),
+                    Span::styled(desc.to_owned(), base),
+                ]));
+            }
+        }
+    }
+    lines
+}
+
+fn draw_modal_overlay(
+    f: &mut Frame,
+    area: Rect,
+    modal: &ModalState,
+    pal: &UiPalette,
+) -> (HitMap<KeyCode>, Option<Rect>, u16) {
     if !modal::modal_fits(area) {
         let fallback = match modal {
             ModalState::Reply { number, body, .. } => format!("To {number}: {}▏", body.value),
             ModalState::New { to, body, .. } => format!("New {} | {}▏", to.value, body.value),
             ModalState::ConfirmDelete { id, .. } => format!("Delete #{id}? y/Esc"),
+            ModalState::Help { .. } => "Keys: q quit, Ctrl-N new, Ctrl-R sync, Esc close".into(),
         };
         let row = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
         f.render_widget(
@@ -1040,10 +1191,10 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPal
             ),
             row,
         );
-        return HitMap::new();
+        return (HitMap::new(), None, 0);
     }
 
-    match modal {
+    let painted = match modal {
         ModalState::Reply {
             number,
             body,
@@ -1072,7 +1223,6 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPal
                 "Enter send · Esc cancel",
                 None,
             )
-            .hits
         }
         ModalState::New {
             to,
@@ -1113,7 +1263,6 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPal
                 "Tab field · Enter send · Esc cancel",
                 None,
             )
-            .hits
         }
         ModalState::ConfirmDelete {
             id,
@@ -1153,9 +1302,29 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPal
                 "Enter/y delete · Esc cancel",
                 None,
             )
-            .hits
         }
-    }
+        ModalState::Help { scroll } => {
+            let max_w = 72u16;
+            let cw = modal_content_width(area, max_w);
+            let (base, muted, accent) = modal_content_styles(Color::Cyan);
+            let lines = build_help_lines(cw, base, muted, accent);
+            modal::draw_dialog(
+                f,
+                area,
+                Modal {
+                    title: "Keyboard Shortcuts",
+                    tone: Color::Cyan,
+                    max_width: max_w,
+                    body: lines,
+                    footer: Vec::new(),
+                    scroll: *scroll,
+                },
+                "Esc/?/q close",
+                None,
+            )
+        }
+    };
+    (painted.hits, Some(painted.popup), painted.max_scroll)
 }
 
 #[cfg(test)]
@@ -1176,12 +1345,14 @@ mod tests {
                 all_ids: Vec::new(),
                 modem: "/org/freedesktop/ModemManager1/Modem/0".into(),
                 failed_fetches: 0,
+                drain_enabled: true,
+                sync_stats: None,
             })
         }
         fn send(&self, _: &str, _: &str) -> Result<String, String> {
             Ok("ok".into())
         }
-        fn delete(&self, _: u32) -> Result<(), String> {
+        fn delete(&self, _: i64) -> Result<(), String> {
             Ok(())
         }
     }
@@ -1189,7 +1360,7 @@ mod tests {
     fn many_messages(count: usize) -> Vec<Thread> {
         let messages = (1..=count)
             .map(|i| Msg {
-                id: i as u32,
+                id: i as i64,
                 number: "10086".into(),
                 ts: format!("2026-12-01 10:{:02}", i % 60),
                 text: format!("message number {i}"),
@@ -1199,7 +1370,7 @@ mod tests {
         vec![Thread {
             number: "10086".into(),
             messages,
-            last_id: count as u32,
+            last_id: count as i64,
         }]
     }
 
@@ -1285,12 +1456,14 @@ mod tests {
                     all_ids: Vec::new(),
                     modem: "/org/freedesktop/ModemManager1/Modem/0".into(),
                     failed_fetches: 0,
+                    drain_enabled: true,
+                    sync_stats: None,
                 })
             }
             fn send(&self, _: &str, _: &str) -> Result<String, String> {
                 Ok("ok".into())
             }
-            fn delete(&self, _: u32) -> Result<(), String> {
+            fn delete(&self, _: i64) -> Result<(), String> {
                 Ok(())
             }
         }
@@ -1299,8 +1472,21 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
         let buf = term.backend().buffer();
-        let status = row_text(buf, 13);
-        assert!(status.contains("Refreshing…"), "expected immediate status: {status:?}");
+        let rule_y = (0..16)
+            .find(|&y| row_text(buf, y).contains('─'))
+            .expect("bottom horizontal rule");
+        for y in 0..rule_y {
+            assert!(
+                !row_text(buf, y).contains("Refreshing…"),
+                "status leaked above rule at row {y}: {:?}",
+                row_text(buf, y)
+            );
+        }
+        let below = ((rule_y + 1)..16)
+            .map(|y| row_text(buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(below.contains("Refreshing…"), "expected immediate status below rule: {below:?}");
     }
 
     #[test]
@@ -1365,15 +1551,25 @@ mod tests {
                 let pos4 = right_pane_text.find("message number 4").expect("msg 4 visible");
                 assert!(pos1 < pos4, "messages must be oldest-first:\n{right_pane_text}");
 
-                // Bottom bar holds ONLY global/list-level shortcuts and reflects conversation sort direction.
+                // Unified bottom bar below rule holds ONLY essential shortcuts on left and status on right.
+                let rule_y = (0..22)
+                    .find(|&y| row_text(buf, y).contains('─'))
+                    .expect("horizontal divider");
+                assert_eq!(rule_y, 20, "expected single-row unified footer below rule");
                 let footer = &rows[21];
                 assert!(footer.contains("q quit"), "{footer:?}");
-                assert!(footer.contains("s sort newest ▼"), "{footer:?}");
                 assert!(footer.contains("Ctrl-N new"), "{footer:?}");
                 assert!(footer.contains("Ctrl-R refresh"), "{footer:?}");
+                assert!(footer.contains("? help"), "{footer:?}");
+                assert!(footer.contains("auto-refresh 15s"), "{footer:?}");
+                assert!(!footer.contains("s sort"), "non-essential shortcut leaked to footer: {footer:?}");
                 assert!(!footer.contains("r reply"), "message action leaked to footer: {footer:?}");
                 assert!(!footer.contains("Ctrl-D delete"), "message action leaked to footer: {footer:?}");
                 assert!(!footer.contains("y copy"), "message action leaked to footer: {footer:?}");
+                // Nothing above the horizontal rule may contain status / auto-refresh text.
+                for (y, row) in rows.iter().enumerate().take(rule_y as usize) {
+                    assert!(!row.contains("auto-refresh"), "status leaked above rule at row {y}: {row:?}");
+                }
 
                 // Inline SealCrypt-style chips appear directly under the focused message.
                 let pal = UiPalette::for_env(true, TerminalTone::Dark);
@@ -1387,7 +1583,7 @@ mod tests {
                 assert_eq!(buf[(copy_rect.x, copy_rect.y)].fg, pal.keycap_fg);
                 assert_eq!(buf[(copy_rect.x, copy_rect.y)].bg, pal.keycap_bg);
 
-                // Toggle conversation sort order -> left header & bottom bar switch to oldest ▲; right header stays fixed.
+                // Toggle conversation sort order -> left header switches to oldest ▲; right header stays fixed; footer stays minimal.
                 app.toggle_sort();
                 term.draw(|f| draw(f, &mut app)).unwrap();
                 let buf = term.backend().buffer();
@@ -1395,7 +1591,7 @@ mod tests {
                 let right_header: String = ((div_x + 1)..96).map(|x| buf[(x as u16, 0)].symbol()).collect();
                 let footer = row_text(buf, 21);
                 assert!(left_header.contains("oldest ▲"), "{left_header:?}");
-                assert!(footer.contains("s sort oldest ▲"), "{footer:?}");
+                assert!(footer.contains("? help"), "{footer:?}");
                 assert!(!right_header.contains('▲') && !right_header.contains('▼'), "{right_header:?}");
 
                 // When Threads pane is focused, inline message chips disappear.
@@ -1807,6 +2003,8 @@ mod tests {
                                     sent: false,
                                 });
                                 term.draw(|f| draw(f, &mut app)).unwrap();
+                                app.modal = Some(ModalState::Help { scroll: 0 });
+                                term.draw(|f| draw(f, &mut app)).unwrap();
                                 app.modal = None;
                             });
                         });
@@ -1814,5 +2012,244 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unified_footer_never_overflows_above_divider_across_widths_and_states() {
+        let backend = Arc::new(StaticBackend(many_messages(4)));
+        let mut app = App::new(backend);
+        app.start_initial_load();
+        for _ in 0..50 {
+            app.tick(Instant::now());
+            if !app.worker.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let t0 = Instant::now();
+
+        for (w, h, expect_single_row) in [(100, 20, true), (80, 20, true), (48, 20, false), (28, 16, false)] {
+            app.drain_enabled = true;
+            app.show_toast(ToastKind::Ok, "✓ refreshed · 1 conversations", t0);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            let rule_y = (0..h)
+                .find(|&y| row_text(buf, y).contains('─'))
+                .expect("horizontal divider");
+            let above = (0..rule_y)
+                .map(|y| row_text(buf, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let below = ((rule_y + 1)..h)
+                .map(|y| row_text(buf, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!above.contains("refreshed"), "toast leaked above rule at {w}x{h}:\n{above}");
+            assert!(!above.contains("auto-refresh"), "idle status leaked above rule at {w}x{h}:\n{above}");
+            assert!(below.contains("q quit"), "missing q quit below rule at {w}x{h}:\n{below}");
+            assert!(below.contains("? help"), "missing ? help below rule at {w}x{h}:\n{below}");
+            assert!(below.contains("refreshed"), "missing toast below rule at {w}x{h}:\n{below}");
+            assert!(
+                app.frame.hint_hits.iter().any(|(_, c)| *c == KeyCode::Char('?')),
+                "missing clickable '? help' hit target at {w}x{h}"
+            );
+            if expect_single_row {
+                assert_eq!(h - rule_y - 1, 1, "expected 1-row footer at {w}x{h}");
+            } else {
+                assert!(h - rule_y > 2, "expected wrapped footer at {w}x{h}");
+            }
+
+            // Also verify --no-drain indicator stays strictly below the divider.
+            app.toast = None;
+            app.drain_enabled = false;
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            let rule_y = (0..h)
+                .find(|&y| row_text(buf, y).contains('─'))
+                .expect("horizontal divider");
+            let above = (0..rule_y)
+                .map(|y| row_text(buf, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let below = ((rule_y + 1)..h)
+                .map(|y| row_text(buf, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!above.contains("no-drain"), "no-drain leaked above rule at {w}x{h}");
+            assert!(below.contains("no-drain"), "missing no-drain below rule at {w}x{h}:\n{below}");
+        }
+    }
+
+    #[test]
+    fn help_modal_renders_all_groups_handles_narrow_and_preserves_contrast() {
+        fn xterm_rgb(color: Color) -> Option<(u8, u8, u8)> {
+            let idx = match color {
+                Color::Black => 0,
+                Color::Red => 1,
+                Color::Green => 2,
+                Color::Yellow => 3,
+                Color::Blue => 4,
+                Color::Magenta => 5,
+                Color::Cyan => 6,
+                Color::Gray => 7,
+                Color::DarkGray => 8,
+                Color::LightRed => 9,
+                Color::LightGreen => 10,
+                Color::LightYellow => 11,
+                Color::LightBlue => 12,
+                Color::LightMagenta => 13,
+                Color::LightCyan => 14,
+                Color::White => 15,
+                Color::Indexed(i) => i,
+                _ => return None,
+            };
+            if idx < 16 {
+                const TABLE: [(u8, u8, u8); 16] = [
+                    (0, 0, 0),
+                    (128, 0, 0),
+                    (0, 128, 0),
+                    (128, 128, 0),
+                    (0, 0, 128),
+                    (128, 0, 128),
+                    (0, 128, 128),
+                    (192, 192, 192),
+                    (128, 128, 128),
+                    (255, 0, 0),
+                    (0, 255, 0),
+                    (255, 255, 0),
+                    (0, 0, 255),
+                    (255, 0, 255),
+                    (0, 255, 255),
+                    (255, 255, 255),
+                ];
+                return Some(TABLE[usize::from(idx)]);
+            }
+            if idx < 232 {
+                const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+                let i = usize::from(idx - 16);
+                return Some((STEPS[i / 36], STEPS[(i / 6) % 6], STEPS[i % 6]));
+            }
+            let v = 8 + (idx - 232) * 10;
+            Some((v, v, v))
+        }
+
+        fn ratio_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+            let rel_lum = |(r, g, b): (u8, u8, u8)| {
+                let chan = |c: u8| {
+                    let s = f64::from(c) / 255.0;
+                    if s <= 0.03928 {
+                        s / 12.92
+                    } else {
+                        ((s + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+            };
+            let (l1, l2) = (rel_lum(a), rel_lum(b));
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        let backend = Arc::new(StaticBackend(many_messages(2)));
+        let mut app = App::new(backend);
+        app.start_initial_load();
+        for _ in 0..50 {
+            app.tick(Instant::now());
+            if !app.worker.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.modal = Some(ModalState::Help { scroll: 0 });
+
+        // Wide terminal: all shortcut groups and footer close hint are visible at once.
+        palette::testing::with_no_color(false, || {
+            for tone in [TerminalTone::Dark, TerminalTone::Light, TerminalTone::Unknown] {
+                palette::testing::with_palette(true, tone, || {
+                    let pal = UiPalette::for_env(true, tone);
+                    let mut term = Terminal::new(TestBackend::new(90, 44)).unwrap();
+                    term.draw(|f| draw(f, &mut app)).unwrap();
+                    let buf = term.backend().buffer();
+                    let all = (0..44)
+                        .map(|y| row_text(buf, y))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    for expected in [
+                        "Keyboard Shortcuts",
+                        "Global",
+                        "Navigation",
+                        "Conversations",
+                        "Message Actions",
+                        "Modals / Compose",
+                        "Mouse",
+                        "Ctrl-N",
+                        "Ctrl-R / F5",
+                        "Ctrl-D",
+                        "Esc/?/q close",
+                        "Click outside",
+                    ] {
+                        assert!(all.contains(expected), "tone={tone:?} missing {expected:?}:\n{all}");
+                    }
+
+                    // Every non-space text cell inside the rounded modal popup must meet >= 4.5:1 contrast.
+                    let popup = app.frame.modal_popup.expect("help popup rect");
+                    let mut checked = 0usize;
+                    for y in (popup.y + 1)..popup.bottom().saturating_sub(1) {
+                        for x in (popup.x + 2)..popup.right().saturating_sub(2) {
+                            let c = &buf[(x, y)];
+                            if c.skip || c.symbol().trim().is_empty() {
+                                continue;
+                            }
+                            if matches!(c.symbol(), "╭" | "╮" | "╰" | "╯" | "─" | "│") {
+                                continue;
+                            }
+                            checked += 1;
+                            assert_eq!(c.bg, pal.surface_elevated, "tone={tone:?} unexpected modal bg at ({x},{y})");
+                            assert_ne!(c.fg, Color::Reset, "tone={tone:?} Reset fg at ({x},{y})");
+                            let r = ratio_rgb(xterm_rgb(c.fg).unwrap(), xterm_rgb(c.bg).unwrap());
+                            assert!(
+                                r >= 4.5,
+                                "tone={tone:?} help modal contrast {r:.2}:1 < 4.5:1 at ({x},{y}) sym={:?} fg={:?} bg={:?}",
+                                c.symbol(),
+                                c.fg,
+                                c.bg
+                            );
+                        }
+                    }
+                    assert!(checked > 40, "expected checked text cells inside help modal, got {checked}");
+                });
+            }
+        });
+
+        // Narrow terminal (40x18): scrollable rounded modal keeps close hint pinned & never panics.
+        palette::testing::with_palette(true, TerminalTone::Dark, || {
+            let mut term = Terminal::new(TestBackend::new(40, 18)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            assert!(app.frame.modal_max_scroll > 0);
+            let buf = term.backend().buffer();
+            let all = (0..18)
+                .map(|y| row_text(buf, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(all.contains("Esc/?/q close"), "narrow help missing close hint:\n{all}");
+            assert!(all.contains("↑/↓"), "narrow help missing scroll hint:\n{all}");
+        });
+
+        // NO_COLOR mode strips explicit colors inside the help modal.
+        palette::testing::with_palette(true, TerminalTone::Dark, || {
+            palette::testing::with_no_color(true, || {
+                let mut term = Terminal::new(TestBackend::new(90, 44)).unwrap();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let popup = app.frame.modal_popup.expect("help popup rect");
+                for y in popup.y..popup.bottom() {
+                    for x in popup.x..popup.right() {
+                        assert_eq!(buf[(x, y)].fg, Color::Reset);
+                        assert_eq!(buf[(x, y)].bg, Color::Reset);
+                    }
+                }
+            });
+        });
     }
 }

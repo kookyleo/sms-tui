@@ -13,7 +13,8 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::app::App;
-use crate::modem::MmcliBackend;
+use crate::modem::MmcliClient;
+use crate::store::{SmsStore, StoreBackedBackend};
 use crate::ui::layout;
 
 /// Restores terminal mode, alternate screen, and mouse capture even on panic.
@@ -28,12 +29,19 @@ impl Drop for TerminalGuard {
 }
 
 /// Launch the interactive TUI after verifying both stdin and stdout are TTYs.
-pub fn run() -> io::Result<()> {
+pub fn run(drain: bool) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(
-            "sms TUI requires an interactive terminal (use --list, --check, --send, or --help)",
+            "sms TUI requires an interactive terminal (use sync, --list, --check, --send, or --help)",
         ));
     }
+
+    let store = SmsStore::open_default().map_err(io::Error::other)?;
+    let backend = Arc::new(StoreBackedBackend::new(
+        Arc::new(store),
+        Arc::new(MmcliClient),
+        drain,
+    ));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -44,11 +52,11 @@ pub fn run() -> io::Result<()> {
     let _guard = TerminalGuard;
     let _ = stdout.execute(EnableMouseCapture);
 
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend)?;
+    let backend_term = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend_term)?;
 
-    let mut app = App::new(Arc::new(MmcliBackend));
-    // Start initial fetch off the UI thread so frame 1 paints immediately.
+    let mut app = App::new(backend);
+    // Load local SQLite history immediately, then sync/drain off the UI thread.
     app.start_initial_load();
 
     while !app.quit {

@@ -29,7 +29,7 @@ pub enum WorkerEvent {
     },
     Deleted {
         seq: u64,
-        id: u32,
+        id: i64,
         result: Result<(), String>,
         refresh: Option<Result<LoadResult, String>>,
     },
@@ -39,7 +39,7 @@ pub enum WorkerEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MutationKind {
     Send { number: String },
-    Delete { id: u32 },
+    Delete { id: i64 },
 }
 
 /// Coordinates background SMS tasks without overlapping duplicate jobs.
@@ -69,6 +69,10 @@ impl Worker {
             refresh_initial: false,
             mutation_in_flight: None,
         }
+    }
+
+    pub fn backend(&self) -> &Arc<dyn SmsBackend> {
+        &self.backend
     }
 
     pub fn is_busy(&self) -> bool {
@@ -139,7 +143,7 @@ impl Worker {
 
     /// Delete an SMS in the background and follow up with a fresh load.
     /// Returns `false` if another mutation is already running.
-    pub fn request_delete(&mut self, id: u32) -> bool {
+    pub fn request_delete(&mut self, id: i64) -> bool {
         if self.mutation_in_flight.is_some() {
             return false;
         }

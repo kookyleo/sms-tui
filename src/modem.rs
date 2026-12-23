@@ -2,11 +2,14 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::store::{ModemClient, SmsStore, StoreBackedBackend, SyncReport, sync_modem_to_store};
 
 const MM: &str = "mmcli";
 /// Fallback label shown for legacy sent SMS that have neither a modem timestamp
@@ -15,10 +18,29 @@ pub const NO_TIMESTAMP_LABEL: &str = "no timestamp";
 /// Compact fallback label for narrow conversation-list rows.
 pub const NO_TIME_SHORT_LABEL: &str = "no time";
 
-/// A single SMS entry loaded from ModemManager.
+/// Lightweight reference returned by `mmcli -m <modem> --messaging-list-sms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModemSmsRef {
+    pub id: u32,
+    pub path: String,
+    pub state_hint: Option<String>,
+}
+
+/// Raw SMS record fetched from ModemManager with its exact `state` field intact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModemSms {
+    pub id: u32,
+    pub path: String,
+    pub number: String,
+    pub ts: String,
+    pub text: String,
+    pub state: String,
+}
+
+/// A single SMS entry displayed by the TUI/CLI (backed by SQLite row id).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Msg {
-    pub id: u32,
+    pub id: i64,
     pub number: String,
     pub ts: String,
     pub text: String,
@@ -30,42 +52,71 @@ pub struct Msg {
 pub struct Thread {
     pub number: String,
     pub messages: Vec<Msg>,
-    pub last_id: u32,
+    pub last_id: i64,
 }
 
-/// Result of loading all SMS entries from the modem.
+/// Result of loading SMS entries from the local SQLite store (optionally after modem sync).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadResult {
     pub threads: Vec<Thread>,
-    pub all_ids: Vec<u32>,
+    pub all_ids: Vec<i64>,
     pub modem: String,
     pub failed_fetches: usize,
+    pub drain_enabled: bool,
+    pub sync_stats: Option<SyncReport>,
 }
 
 /// Abstraction over SMS storage operations so the TUI and worker are testable.
 pub trait SmsBackend: Send + Sync {
+    fn drain_enabled(&self) -> bool {
+        true
+    }
+    /// Optional instant local read used on startup before the background modem sync finishes.
+    fn load_local(&self) -> Option<Result<LoadResult, String>> {
+        None
+    }
     fn load(&self) -> Result<LoadResult, String>;
     fn send(&self, number: &str, text: &str) -> Result<String, String>;
-    fn delete(&self, id: u32) -> Result<(), String>;
+    fn delete(&self, id: i64) -> Result<(), String>;
 }
 
-/// Live backend talking to ModemManager via `mmcli`.
+/// Live ModemManager client backed by `mmcli`.
 #[derive(Default)]
-pub struct MmcliBackend;
+pub struct MmcliClient;
 
-impl SmsBackend for MmcliBackend {
-    fn load(&self) -> Result<LoadResult, String> {
-        load_from_modem()
+impl ModemClient for MmcliClient {
+    fn resolve_modem_path(&self) -> Result<String, String> {
+        resolve_modem_path()
     }
 
-    fn send(&self, number: &str, text: &str) -> Result<String, String> {
-        send_sms(number, text)
+    fn list_sms(&self, modem_path: &str) -> Result<Vec<ModemSmsRef>, String> {
+        let out = run_mm(&["-m", modem_path, "--messaging-list-sms"])?;
+        Ok(parse_sms_refs(&out))
     }
 
-    fn delete(&self, id: u32) -> Result<(), String> {
-        let mp = resolve_modem_path()?;
-        let id_s = id.to_string();
-        run_mm(&["-m", &mp, "--messaging-delete-sms", &id_s]).map(|_| ())
+    fn fetch_sms(&self, sms_path: &str) -> Result<Option<ModemSms>, String> {
+        let out = run_mm(&["-s", sms_path])?;
+        let id = sms_path
+            .rsplit_once("/SMS/")
+            .and_then(|(_, rest)| leading_u32(rest))
+            .or_else(|| leading_u32(sms_path))
+            .ok_or_else(|| format!("failed to parse SMS id from path {sms_path}"))?;
+        Ok(parse_modem_sms(id, sms_path, &out))
+    }
+
+    fn create_sms(&self, modem_path: &str, number: &str, text: &str) -> Result<(u32, String), String> {
+        let spec = format_create_spec(number, text)?;
+        let out = run_mm(&["-m", modem_path, "--messaging-create-sms", &spec])?;
+        parse_created_sms(&out).ok_or_else(|| "failed to parse created SMS path".to_string())
+    }
+
+    fn send_created_sms(&self, sms_path: &str) -> Result<(), String> {
+        run_mm(&["-s", sms_path, "--send"]).map(|_| ())
+    }
+
+    fn delete_sms(&self, modem_path: &str, sms_path: &str) -> Result<(), String> {
+        let delete_arg = format!("--messaging-delete-sms={sms_path}");
+        run_mm(&["-m", modem_path, &delete_arg]).map(|_| ())
     }
 }
 
@@ -105,15 +156,57 @@ fn parse_modem_path(output: &str) -> Option<String> {
     })
 }
 
+/// Parse `mmcli -m <modem> --messaging-list-sms` lines into sorted, deduplicated
+/// [`ModemSmsRef`] entries, preserving any parenthesized state hint (e.g. `(receiving)`).
+pub fn parse_sms_refs(output: &str) -> Vec<ModemSmsRef> {
+    let mut by_id: HashMap<u32, ModemSmsRef> = HashMap::new();
+    for line in output.lines() {
+        let Some(token) = line.split_whitespace().find(|tok| tok.contains("/SMS/")) else {
+            continue;
+        };
+        let Some((_, rest)) = token.rsplit_once("/SMS/") else {
+            continue;
+        };
+        let Some(id) = leading_u32(rest) else {
+            continue;
+        };
+        let path = token.trim_end_matches(|c: char| !c.is_ascii_digit()).to_owned();
+        let state_hint = line
+            .rsplit_once('(')
+            .and_then(|(_, after)| after.split_once(')'))
+            .map(|(s, _)| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        by_id
+            .entry(id)
+            .and_modify(|existing| {
+                if existing.state_hint.is_none() {
+                    existing.state_hint = state_hint.clone();
+                }
+            })
+            .or_insert(ModemSmsRef {
+                id,
+                path,
+                state_hint,
+            });
+    }
+    let mut refs: Vec<ModemSmsRef> = by_id.into_values().collect();
+    refs.sort_unstable_by_key(|r| r.id);
+    refs
+}
+
+fn parse_created_sms(output: &str) -> Option<(u32, String)> {
+    output.lines().find_map(|line| {
+        let token = line.split_whitespace().find(|tok| tok.contains("/SMS/"))?;
+        let path = token.trim_end_matches(|c: char| !c.is_ascii_digit()).to_owned();
+        let (_, rest) = path.rsplit_once("/SMS/")?;
+        let id = leading_u32(rest)?;
+        Some((id, path))
+    })
+}
+
+#[cfg(test)]
 fn parse_sms_ids(output: &str) -> Vec<u32> {
-    let mut ids: Vec<u32> = output
-        .lines()
-        .filter_map(|line| line.rsplit_once("/SMS/").map(|(_, rest)| rest))
-        .filter_map(leading_u32)
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    parse_sms_refs(output).into_iter().map(|r| r.id).collect()
 }
 
 fn leading_u32(s: &str) -> Option<u32> {
@@ -153,14 +246,15 @@ fn clean_mm_timestamp(val: &str) -> Option<String> {
     }
 }
 
-/// Parse `mmcli -s <id>` stdout into a [`Msg`], preserving multi-line bodies.
+/// Parse `mmcli -s <path>` stdout into a [`ModemSms`], preserving multi-line bodies
+/// and the exact `state` field (`received`, `receiving`, `sent`, `sending`, etc.).
 /// Uses `timestamp` when present and falls back to `discharge timestamp`.
-pub fn parse_sms(id: u32, output: &str) -> Option<Msg> {
+pub fn parse_modem_sms(id: u32, path: &str, output: &str) -> Option<ModemSms> {
     let mut number = String::new();
     let mut ts = String::new();
     let mut discharge_ts = String::new();
     let mut text = String::new();
-    let mut sent = false;
+    let mut state = String::new();
     let mut in_text = false;
     let mut key_col: Option<usize> = None;
 
@@ -193,7 +287,7 @@ pub fn parse_sms(id: u32, output: &str) -> Option<Msg> {
                         }
                     }
                     "state" => {
-                        sent = matches!(val, "sent" | "sending" | "failed");
+                        state = val.trim().to_ascii_lowercase();
                     }
                     "text" if text.is_empty() => {
                         text = val.to_owned();
@@ -224,14 +318,32 @@ pub fn parse_sms(id: u32, output: &str) -> Option<Msg> {
         ts = discharge_ts;
     }
 
-    if number.is_empty() && text.is_empty() && !sent {
+    let is_sent = matches!(state.as_str(), "sent" | "sending" | "failed");
+    let is_receiving = state == "receiving";
+    if number.is_empty() && text.is_empty() && !is_sent && !is_receiving {
         return None;
     }
-    Some(Msg {
+    Some(ModemSms {
         id,
+        path: path.to_owned(),
         number,
         ts,
         text,
+        state,
+    })
+}
+
+/// Parse `mmcli -s <id>` stdout into a [`Msg`], preserving multi-line bodies.
+#[cfg(test)]
+pub fn parse_sms(id: u32, output: &str) -> Option<Msg> {
+    let path = format!("/org/freedesktop/ModemManager1/SMS/{id}");
+    let raw = parse_modem_sms(id, &path, output)?;
+    let sent = matches!(raw.state.as_str(), "sent" | "sending" | "failed");
+    Some(Msg {
+        id: i64::from(raw.id),
+        number: raw.number,
+        ts: raw.ts,
+        text: raw.text,
         sent,
     })
 }
@@ -413,8 +525,8 @@ fn parse_ts_key(ts: &str) -> TsKey {
 /// sensible relative position (bubbling after earlier messages even if an
 /// older entry has a higher id) while messages with real timestamps always
 /// sort by their UTC epoch time (even across timezone offsets or SIM re-indexing).
-fn effective_timestamps(msgs: &[&Msg]) -> HashMap<u32, TsKey> {
-    let mut by_id: Vec<(u32, &str)> = msgs.iter().map(|m| (m.id, m.ts.as_str())).collect();
+fn effective_timestamps(msgs: &[&Msg]) -> HashMap<i64, TsKey> {
+    let mut by_id: Vec<(i64, &str)> = msgs.iter().map(|m| (m.id, m.ts.as_str())).collect();
     by_id.sort_unstable_by_key(|&(id, _)| id);
 
     let mut latest = TsKey::Unknown;
@@ -440,7 +552,7 @@ pub fn sort_threads(threads: &mut [Thread], newest_first: bool) {
     let all_msgs: Vec<&Msg> = threads.iter().flat_map(|t| t.messages.iter()).collect();
     let eff = effective_timestamps(&all_msgs);
 
-    let mut thread_keys: HashMap<usize, (TsKey, u32)> = HashMap::with_capacity(threads.len());
+    let mut thread_keys: HashMap<usize, (TsKey, i64)> = HashMap::with_capacity(threads.len());
     for (idx, t) in threads.iter_mut().enumerate() {
         t.messages.sort_by(|a, b| {
             let a_ts = eff.get(&a.id).cloned().unwrap_or_else(|| parse_ts_key(&a.ts));
@@ -510,25 +622,60 @@ pub fn group_threads(mut msgs: Vec<Msg>) -> Vec<Thread> {
 /// outgoing SMS-SUBMIT entries, so `sms` records wall-clock send timestamps in
 /// `$XDG_STATE_HOME/sms/sent-timestamps` (keyed by id + number + body digest,
 /// avoiding plaintext message bodies on disk).
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct SentTimestampStore {
     path: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SentTimestampEntry {
-    id: u32,
-    ts: String,
-    number: String,
-    fingerprint: String,
+pub struct SentTimestampEntry {
+    pub id: u32,
+    pub ts: String,
+    pub number: String,
+    pub fingerprint: String,
 }
 
+/// Parse legacy `sent-timestamps` TSV lines, skipping blank or malformed lines.
+pub fn load_sent_timestamp_entries(raw: &str) -> Vec<SentTimestampEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\t');
+        let (Some(id_s), Some(ts_s), Some(num_s), Some(fp_s)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(id) = id_s.parse::<u32>() else {
+            continue;
+        };
+        let ts = ts_s.trim();
+        let fp = fp_s.trim();
+        if ts.is_empty() || fp.is_empty() {
+            continue;
+        }
+        entries.push(SentTimestampEntry {
+            id,
+            ts: ts.to_owned(),
+            number: unescape_tsv(num_s),
+            fingerprint: fp.to_owned(),
+        });
+    }
+    entries.sort_by_key(|a| (a.id, parse_ts_key(&a.ts)));
+    entries
+}
+
+#[cfg(test)]
 impl Default for SentTimestampStore {
     fn default() -> Self {
         Self::at(state_dir().join("sent-timestamps"))
     }
 }
 
+#[cfg(test)]
 impl SentTimestampStore {
     pub fn at(path: PathBuf) -> Self {
         Self { path }
@@ -547,7 +694,7 @@ impl SentTimestampStore {
         let fp = body_fingerprint(text);
         let line = format!("{id}\t{ts_clean}\t{escaped_num}\t{fp}\n");
 
-        let mut opts = OpenOptions::new();
+        let mut opts = std::fs::OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
         {
@@ -565,34 +712,7 @@ impl SentTimestampStore {
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-        let mut entries = Vec::new();
-        for line in raw.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let mut parts = line.splitn(4, '\t');
-            let (Some(id_s), Some(ts_s), Some(num_s), Some(fp_s)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            let Ok(id) = id_s.parse::<u32>() else {
-                continue;
-            };
-            let ts = ts_s.trim();
-            let fp = fp_s.trim();
-            if ts.is_empty() || fp.is_empty() {
-                continue;
-            }
-            entries.push(SentTimestampEntry {
-                id,
-                ts: ts.to_owned(),
-                number: unescape_tsv(num_s),
-                fingerprint: fp.to_owned(),
-            });
-        }
-        entries.sort_by_key(|a| (a.id, parse_ts_key(&a.ts)));
-        entries
+        load_sent_timestamp_entries(&raw)
     }
 
     /// Fill missing timestamps on sent messages without overriding any timestamp
@@ -624,7 +744,10 @@ impl SentTimestampStore {
             let m = &msgs[mi];
             let fp = &fps[ti];
             if let Some(ei) = entries.iter().enumerate().find_map(|(ei, e)| {
-                (!used[ei] && e.id == m.id && e.number == m.number && &e.fingerprint == fp)
+                (!used[ei]
+                    && i64::from(e.id) == m.id
+                    && e.number == m.number
+                    && &e.fingerprint == fp)
                     .then_some(ei)
             }) {
                 msgs[mi].ts = entries[ei].ts.clone();
@@ -657,7 +780,7 @@ impl SentTimestampStore {
             let m = &msgs[mi];
             let fp = &fps[ti];
             if let Some(ei) = entries.iter().enumerate().find_map(|(ei, e)| {
-                (!used[ei] && e.id == m.id && &e.fingerprint == fp).then_some(ei)
+                (!used[ei] && i64::from(e.id) == m.id && &e.fingerprint == fp).then_some(ei)
             }) {
                 msgs[mi].ts = entries[ei].ts.clone();
                 used[ei] = true;
@@ -667,6 +790,7 @@ impl SentTimestampStore {
     }
 }
 
+#[cfg(test)]
 fn escape_tsv(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -704,13 +828,13 @@ fn unescape_tsv(s: &str) -> String {
     out
 }
 
-fn normalize_body_for_match(text: &str) -> String {
+pub fn normalize_body_for_match(text: &str) -> String {
     text.replace('\r', "").trim().to_owned()
 }
 
 /// Two independent 64-bit hashes + byte length so sent-timestamp matching
 /// works across unicode/multi-line bodies without saving plaintext SMS text.
-fn body_fingerprint(text: &str) -> String {
+pub fn body_fingerprint(text: &str) -> String {
     let norm = normalize_body_for_match(text);
     let bytes = norm.as_bytes();
     let mut h1: u64 = 0xcbf29ce484222325;
@@ -722,37 +846,6 @@ fn body_fingerprint(text: &str) -> String {
         h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
     }
     format!("{}:{h1:016x}{h2:016x}", bytes.len())
-}
-
-/// Load all SMS threads from the active modem, enriching sent SMS with locally
-/// recorded timestamps when ModemManager omits them.
-pub fn load_from_modem() -> Result<LoadResult, String> {
-    let modem = resolve_modem_path()?;
-    let list_out = run_mm(&["-m", &modem, "--messaging-list-sms"])?;
-    let all_ids = parse_sms_ids(&list_out);
-
-    let mut msgs = Vec::with_capacity(all_ids.len());
-    let mut failed_fetches = 0usize;
-    for &id in &all_ids {
-        let id_s = id.to_string();
-        match run_mm(&["-s", &id_s]) {
-            Ok(out) => {
-                if let Some(m) = parse_sms(id, &out) {
-                    msgs.push(m);
-                }
-            }
-            Err(_) => failed_fetches += 1,
-        }
-    }
-
-    SentTimestampStore::default().apply(&mut msgs);
-
-    Ok(LoadResult {
-        threads: group_threads(msgs),
-        all_ids,
-        modem,
-        failed_fetches,
-    })
 }
 
 /// Escape an SMS creation spec for `mmcli --messaging-create-sms`.
@@ -771,77 +864,112 @@ pub fn format_create_spec(number: &str, text: &str) -> Result<String, String> {
     Ok(format!("number={num},text=\"{escaped}\""))
 }
 
-/// Create and send one SMS via ModemManager, persisting a local send timestamp.
-pub fn send_sms(number: &str, text: &str) -> Result<String, String> {
-    if text.trim().is_empty() {
-        return Err("message text is empty".into());
-    }
-    let spec = format_create_spec(number, text)?;
-    let mp = resolve_modem_path()?;
-    let out = run_mm(&["-m", &mp, "--messaging-create-sms", &spec])?;
-    let id = out
-        .rsplit_once("/SMS/")
-        .and_then(|(_, rest)| leading_u32(rest))
-        .ok_or_else(|| "failed to parse created SMS id".to_string())?;
-    let id_s = id.to_string();
-    run_mm(&["-s", &id_s, "--send"]).map_err(|e| format!("send failed ({e})"))?;
-    let ts = now_local_timestamp();
-    let _ = SentTimestampStore::default().record(id, number.trim(), text, &ts);
-    Ok(format!("Sent to {} (SMS #{id})", number.trim()))
-}
-
-fn state_dir() -> PathBuf {
+pub fn state_dir() -> PathBuf {
     let mut p = dirs::state_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
     p.push("sms");
     p
 }
 
+/// Sync complete messages from ModemManager into SQLite and optionally drain them.
+pub fn cmd_sync(drain: bool) -> Result<(), String> {
+    let store = SmsStore::open_default()?;
+    let report = sync_modem_to_store(&store, &MmcliClient, drain)?;
+    println!("{}", report.summary_line());
+    for err in &report.errors {
+        eprintln!("sms: {err}");
+    }
+    if report.has_errors() {
+        Err(format!(
+            "sync finished with errors (failed_fetches={}, store_failures={}, drain_failures={})",
+            report.failed_fetches, report.store_failures, report.drain_failures
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Notify desktop about newly received SMS (used by systemd units).
-pub fn cmd_check() -> Result<(), String> {
-    let loaded = load_from_modem()?;
+/// Deduplicates notifications by stable SQLite `dedup_key` so SIM re-indexing
+/// and modem draining never cause missed or duplicate alerts.
+pub fn cmd_check(drain: bool) -> Result<(), String> {
+    let store = SmsStore::open_default()?;
+    let report = sync_modem_to_store(&store, &MmcliClient, drain)?;
+    for err in &report.errors {
+        eprintln!("sms: {err}");
+    }
     let dir = state_dir();
     let _ = fs::create_dir_all(&dir);
-    let known_path = dir.join("known-ids");
-    let known: HashSet<u32> = fs::read_to_string(&known_path)
+    let known_keys_path = dir.join("known-keys");
+    let has_known_keys = known_keys_path.exists();
+    let mut known_keys: HashSet<String> = fs::read_to_string(&known_keys_path)
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| l.trim().parse().ok())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
         .collect();
 
-    for t in &loaded.threads {
-        for m in &t.messages {
-            if !m.sent && !known.contains(&m.id) {
-                let title = if m.number.is_empty() {
-                    "Unknown number"
-                } else {
-                    m.number.as_str()
-                };
-                let body: String = m.text.chars().take(120).collect();
-                let _ = Command::new("notify-send")
-                    .args(["-u", "normal", "-a", "Operator Messages", "-t", "15000"])
-                    .arg(title)
-                    .arg(body)
-                    .spawn();
-            }
+    // Seed once from legacy `known-ids` to avoid an upgrade notification burst.
+    let legacy_known_ids: HashSet<u32> = if !has_known_keys {
+        fs::read_to_string(dir.join("known-ids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let received = store.active_received_for_notify()?;
+    for item in received {
+        let already_known = known_keys.contains(&item.dedup_key)
+            || (!has_known_keys
+                && item
+                    .last_modem_id
+                    .is_some_and(|id| legacy_known_ids.contains(&id)));
+        if !already_known {
+            let title = if item.number.is_empty() {
+                "Unknown number"
+            } else {
+                item.number.as_str()
+            };
+            let body: String = item.body.chars().take(120).collect();
+            let _ = Command::new("notify-send")
+                .args(["-u", "normal", "-a", "Operator Messages", "-t", "15000"])
+                .arg(title)
+                .arg(body)
+                .spawn();
         }
+        known_keys.insert(item.dedup_key);
     }
 
-    let mut all = loaded.all_ids;
-    for t in &loaded.threads {
-        for m in &t.messages {
-            all.push(m.id);
-        }
-    }
-    all.sort_unstable();
-    all.dedup();
-    let content: Vec<String> = all.into_iter().map(|i| i.to_string()).collect();
-    let _ = fs::write(&known_path, content.join("\n"));
+    let mut sorted_keys: Vec<String> = known_keys.into_iter().collect();
+    sorted_keys.sort_unstable();
+    let _ = fs::write(&known_keys_path, sorted_keys.join("\n"));
     Ok(())
 }
 
-/// Print a flat list of stored SMS, newest first.
-pub fn cmd_list() -> Result<(), String> {
-    let loaded = load_from_modem()?;
+/// Print a flat list of stored SMS from SQLite (syncing from modem first), newest first.
+pub fn cmd_list(drain: bool) -> Result<(), String> {
+    let store = SmsStore::open_default()?;
+    let sync_err = match sync_modem_to_store(&store, &MmcliClient, drain) {
+        Ok(report) => {
+            for err in &report.errors {
+                eprintln!("sms: {err}");
+            }
+            None
+        }
+        Err(err) => {
+            eprintln!("sms: sync warning (showing local history): {err}");
+            Some(err)
+        }
+    };
+    let loaded = store.load_result(None, drain, None)?;
+    if loaded.all_ids.is_empty() {
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
+    }
     let mut msgs: Vec<&Msg> = loaded.threads.iter().flat_map(|t| &t.messages).collect();
     let eff = effective_timestamps(&msgs);
     msgs.sort_by(|a, b| {
@@ -867,8 +995,9 @@ pub fn cmd_list() -> Result<(), String> {
     Ok(())
 }
 
-/// Send an SMS from the CLI, reading body from stdin if omitted.
-pub fn cmd_send(number: &str, text: Option<&str>) -> Result<(), String> {
+/// Send an SMS from the CLI, saving the exact local send timestamp to SQLite
+/// and draining the modem copy once confirmed `sent` (unless `drain` is false).
+pub fn cmd_send(number: &str, text: Option<&str>, drain: bool) -> Result<(), String> {
     let text = match text {
         Some(t) => t.to_owned(),
         None => {
@@ -881,7 +1010,9 @@ pub fn cmd_send(number: &str, text: Option<&str>) -> Result<(), String> {
             t.trim_end().to_owned()
         }
     };
-    let msg = send_sms(number, &text)?;
+    let store = Arc::new(SmsStore::open_default()?);
+    let backend = StoreBackedBackend::new(store, Arc::new(MmcliClient), drain);
+    let msg = backend.send(number, &text)?;
     println!("{msg}");
     Ok(())
 }
@@ -1234,5 +1365,35 @@ mod tests {
         );
         assert!(format_create_spec("", "hi").is_err());
         assert!(format_create_spec("123,456", "hi").is_err());
+    }
+
+    #[test]
+    fn parses_sms_refs_state_hints_and_receiving_modem_sms() {
+        let list = "\
+            /org/freedesktop/ModemManager1/SMS/5 (received)\n\
+            /org/freedesktop/ModemManager1/SMS/6 (receiving)\n\
+            /org/freedesktop/ModemManager1/SMS/7\n\
+            /org/freedesktop/ModemManager1/SMS/6 (receiving)\n";
+        let refs = parse_sms_refs(list);
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0].id, 5);
+        assert_eq!(refs[0].state_hint.as_deref(), Some("received"));
+        assert_eq!(refs[1].id, 6);
+        assert_eq!(refs[1].path, "/org/freedesktop/ModemManager1/SMS/6");
+        assert_eq!(refs[1].state_hint.as_deref(), Some("receiving"));
+        assert_eq!(refs[2].id, 7);
+        assert_eq!(refs[2].state_hint, None);
+
+        let partial = "\
+  Properties |                 state: receiving\n";
+        let sms = parse_modem_sms(6, "/org/freedesktop/ModemManager1/SMS/6", partial).unwrap();
+        assert_eq!(sms.state, "receiving");
+        assert_eq!(sms.id, 6);
+
+        let created = "successfully created new SMS: /org/freedesktop/ModemManager1/SMS/42\n";
+        assert_eq!(
+            parse_created_sms(created),
+            Some((42, "/org/freedesktop/ModemManager1/SMS/42".into()))
+        );
     }
 }
