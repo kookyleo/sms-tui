@@ -14,7 +14,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, Focus, FrameHits, ModalState, NewField, TextInput, ToastKind};
+use crate::app::{App, Focus, FrameHits, ModalState, MsgAction, NewField, TextInput, ToastKind};
 use crate::modem::{Thread, view_order};
 use crate::ui::modal::{
     self, HINT_SEP, HitMap, Modal, modal_content_styles, modal_content_width, wrapped_hint_hits,
@@ -187,6 +187,7 @@ fn draw_threads_pane(
     if area.is_empty() {
         return;
     }
+    hits.left_pane_area = area;
     let (header, content) = pane_header_area(area);
     let focused = app.focus == Focus::Threads && app.modal.is_none();
 
@@ -203,7 +204,7 @@ fn draw_threads_pane(
     };
     let dot = if focused { "● " } else { "  " };
     let title = format!("{dot}Conversations ({})", app.threads.len());
-    f.render_widget(Line::styled(title, title_style), header);
+    render_pane_header(f, header, &title, &["newest ▼", "▼"], title_style, pal);
 
     hits.left_pane = content;
     if content.is_empty() {
@@ -256,6 +257,44 @@ fn draw_threads_pane(
     }
 }
 
+fn render_pane_header(
+    f: &mut Frame,
+    header: Rect,
+    title_left: &str,
+    meta_candidates: &[&str],
+    title_style: Style,
+    pal: &UiPalette,
+) {
+    let meta_right = meta_candidates
+        .iter()
+        .copied()
+        .find(|m| !m.is_empty() && header.width > display_width(m) as u16 + 4)
+        .filter(|m| {
+            let min_title = display_width(title_left).min(12) as u16;
+            header.width >= min_title + 1 + display_width(m) as u16
+        })
+        .unwrap_or("");
+    let meta_w = display_width(meta_right) as u16;
+    if !meta_right.is_empty() && header.width > meta_w + 1 {
+        let left_area = Rect::new(header.x, header.y, header.width - meta_w - 1, 1);
+        let right_area = Rect::new(header.right() - meta_w, header.y, meta_w, 1);
+        f.render_widget(
+            Line::styled(truncate_width(title_left, usize::from(left_area.width)), title_style),
+            left_area,
+        );
+        f.render_widget(
+            Line::styled(meta_right.to_owned(), Style::default().fg(pal.muted))
+                .alignment(Alignment::Right),
+            right_area,
+        );
+    } else {
+        f.render_widget(
+            Line::styled(truncate_width(title_left, usize::from(header.width)), title_style),
+            header,
+        );
+    }
+}
+
 fn format_thread_item(
     t: &Thread,
     selected: bool,
@@ -265,8 +304,8 @@ fn format_thread_item(
 ) -> Vec<Line<'static>> {
     let last = t.messages.last();
     let dir = match last {
-        Some(m) if m.sent => "→ ",
-        Some(_) => "← ",
+        Some(m) if m.sent => "↑ ",
+        Some(_) => "↓ ",
         None => "",
     };
     let when_raw = last
@@ -283,26 +322,51 @@ fn format_thread_item(
         .map(|m| m.text.replace('\n', " "))
         .unwrap_or_default();
 
-    let (rail, rail_fg, row_bg, primary_fg, secondary_fg, modifier) = if selected {
+    let no_color = palette::no_color();
+    let (rail, rail_fg, row_bg, primary_fg, secondary_fg, dir_fg, row_mod, title_mod) = if selected
+    {
         let style = pal.selected_style(focused);
-        let bg = style.bg;
-        let fg = style.fg.unwrap_or(pal.ink);
-        let rfg = if focused { pal.accent } else { pal.muted };
-        let rch = if pal.is_256 && !palette::no_color() {
+        let rfg = pal.selected_rail_fg(focused);
+        let rch = if pal.is_256 && !no_color {
             "┃ "
         } else if focused {
             "› "
         } else {
-            "  "
+            "│ "
         };
-        let sec = if focused && pal.is_256 {
-            pal.muted
+        let fg = style.fg.unwrap_or(pal.ink);
+        let sec = pal.selected_secondary_fg(focused);
+        let dfg = if last.is_some_and(|m| m.sent) {
+            pal.selected_sent_fg(focused)
         } else {
-            fg
+            sec
         };
-        (rch, rfg, bg, fg, sec, style.add_modifier)
+        (
+            rch,
+            rfg,
+            style.bg,
+            fg,
+            sec,
+            dfg,
+            style.add_modifier,
+            style.add_modifier | Modifier::BOLD,
+        )
     } else {
-        ("  ", pal.divider, None, pal.ink, pal.muted, Modifier::empty())
+        let dfg = if last.is_some_and(|m| m.sent) {
+            pal.sent_fg
+        } else {
+            pal.muted
+        };
+        (
+            "  ",
+            pal.divider,
+            None,
+            pal.ink,
+            pal.muted,
+            dfg,
+            Modifier::empty(),
+            Modifier::BOLD,
+        )
     };
 
     let rail_w = display_width(rail);
@@ -330,24 +394,23 @@ fn format_thread_item(
     let num_text = truncate_width(&t.number, num_budget);
     let gap1 = inner_w.saturating_sub(display_width(&num_text) + display_width(&right_meta));
 
-    let bg_opt = row_bg.unwrap_or(Color::Reset);
-    let apply_bg = |s: Style| if row_bg.is_some() { s.bg(bg_opt) } else { s };
+    let apply_row = |s: Style| {
+        let s = match row_bg {
+            Some(bg) => s.bg(bg),
+            None => s,
+        };
+        if !row_mod.is_empty() {
+            s.add_modifier(row_mod)
+        } else {
+            s
+        }
+    };
 
     let line1 = Line::from(vec![
-        Span::styled(rail, apply_bg(Style::default().fg(rail_fg))),
-        Span::styled(
-            num_text,
-            apply_bg(Style::default().fg(primary_fg).add_modifier(modifier | Modifier::BOLD)),
-        ),
-        Span::styled(" ".repeat(gap1), apply_bg(Style::default())),
-        Span::styled(
-            right_meta,
-            apply_bg(Style::default().fg(secondary_fg).add_modifier(if palette::no_color() && selected && focused {
-                Modifier::REVERSED
-            } else {
-                Modifier::empty()
-            })),
-        ),
+        Span::styled(rail, apply_row(Style::default().fg(rail_fg))),
+        Span::styled(num_text, apply_row(Style::default().fg(primary_fg)).add_modifier(title_mod)),
+        Span::styled(" ".repeat(gap1), apply_row(Style::default().fg(primary_fg))),
+        Span::styled(right_meta, apply_row(Style::default().fg(secondary_fg))),
     ]);
 
     // Row 2: direction indicator + truncated preview snippet.
@@ -357,14 +420,10 @@ fn format_thread_item(
     let gap2 = inner_w.saturating_sub(line2_used);
 
     let line2 = Line::from(vec![
-        Span::styled(rail, apply_bg(Style::default().fg(rail_fg))),
-        Span::styled(dir, apply_bg(Style::default().fg(if last.is_some_and(|m| m.sent) { pal.sent_fg } else { secondary_fg }))),
-        Span::styled(snip_text, apply_bg(Style::default().fg(secondary_fg).add_modifier(if palette::no_color() && selected && focused {
-            Modifier::REVERSED
-        } else {
-            Modifier::empty()
-        }))),
-        Span::styled(" ".repeat(gap2), apply_bg(Style::default())),
+        Span::styled(rail, apply_row(Style::default().fg(rail_fg))),
+        Span::styled(dir, apply_row(Style::default().fg(dir_fg))),
+        Span::styled(snip_text, apply_row(Style::default().fg(secondary_fg))),
+        Span::styled(" ".repeat(gap2), apply_row(Style::default().fg(secondary_fg))),
     ]);
 
     vec![line1, line2]
@@ -380,17 +439,24 @@ fn draw_conversation_pane(
     if area.is_empty() {
         return None;
     }
+    hits.right_pane_area = area;
     let (header, content) = pane_header_area(area);
     let focused = app.focus == Focus::Conversation && app.modal.is_none();
 
-    let (title_left, meta_right) = match app.thread() {
+    let (title_left, meta_full, meta_mid, meta_short) = match app.thread() {
         Some(t) => {
-            let order = if app.newest_first { "newest" } else { "oldest" };
+            let (order_long, order_short, arrow) = if app.newest_first {
+                ("newest first", "newest", "▼")
+            } else {
+                ("oldest first", "oldest", "▲")
+            };
             let dot = if focused { "● " } else { "  " };
             let noun = if t.messages.len() == 1 { "msg" } else { "msgs" };
             (
                 format!("{dot}{}", t.number),
-                format!("{} {noun} · {order}", t.messages.len()),
+                format!("{} {noun} · {order_long} {arrow}", t.messages.len()),
+                format!("{order_short} {arrow}"),
+                arrow.to_owned(),
             )
         }
         None => {
@@ -399,7 +465,7 @@ fn draw_conversation_pane(
             } else {
                 "  No conversation"
             };
-            (text.to_owned(), String::new())
+            (text.to_owned(), String::new(), String::new(), String::new())
         }
     };
     let header_style = if palette::no_color() {
@@ -413,24 +479,14 @@ fn draw_conversation_pane(
     } else {
         Style::default().fg(pal.ink).add_modifier(Modifier::BOLD)
     };
-    let meta_w = display_width(&meta_right) as u16;
-    if !meta_right.is_empty() && header.width > meta_w + 4 {
-        let left_area = Rect::new(header.x, header.y, header.width - meta_w - 1, 1);
-        let right_area = Rect::new(header.right() - meta_w, header.y, meta_w, 1);
-        f.render_widget(
-            Line::styled(truncate_width(&title_left, usize::from(left_area.width)), header_style),
-            left_area,
-        );
-        f.render_widget(
-            Line::styled(meta_right, Style::default().fg(pal.muted)).alignment(Alignment::Right),
-            right_area,
-        );
-    } else {
-        f.render_widget(
-            Line::styled(truncate_width(&title_left, usize::from(header.width)), header_style),
-            header,
-        );
-    }
+    render_pane_header(
+        f,
+        header,
+        &title_left,
+        &[&meta_full, &meta_mid, &meta_short],
+        header_style,
+        pal,
+    );
 
     hits.right_pane = content;
     if content.is_empty() {
@@ -453,11 +509,14 @@ fn draw_conversation_pane(
 
     let width = content.width.max(1);
     let body_wrap_w = width.saturating_sub(2).max(1);
+    let viewport = usize::from(content.height);
     let order = view_order(t.messages.len(), app.newest_first);
     let selected_idx = app.mi.min(order.len().saturating_sub(1));
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut blocks: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+    let mut body_blocks: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+    let mut pending_action_hits: Vec<(usize, u16, u16, MsgAction)> = Vec::new();
 
     for (display_idx, &vo) in order.iter().enumerate() {
         let m = &t.messages[vo];
@@ -466,20 +525,31 @@ fn draw_conversation_pane(
         let start = lines.len();
 
         let sel_style = pal.selected_style(focused);
-        let use_tint = show_sel && !(palette::no_color() && !focused);
-        let rail_fg = if focused { pal.accent } else { pal.muted };
-        let body_fg = if m.sent {
-            if use_tint && !focused && pal.is_256 {
-                pal.muted
+        let use_sel_style = show_sel && !(palette::no_color() && !focused);
+        let rail_fg = if use_sel_style {
+            pal.selected_rail_fg(focused)
+        } else {
+            pal.divider
+        };
+        let body_fg = if use_sel_style {
+            if m.sent {
+                pal.selected_sent_fg(focused)
             } else {
-                pal.sent_fg
+                sel_style.fg.unwrap_or(pal.ink)
             }
-        } else if use_tint {
-            sel_style.fg.unwrap_or(pal.ink)
+        } else if m.sent {
+            pal.sent_fg
         } else {
             pal.ink
         };
-        let row_bg = use_tint.then_some(sel_style.bg).flatten();
+        let row_bg = use_sel_style.then_some(sel_style.bg).flatten();
+        let body_mod = if use_sel_style {
+            sel_style.add_modifier
+        } else if show_sel {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
         let meta_fg = pal.muted;
 
         let ts_label = if m.ts.is_empty() && m.sent {
@@ -489,14 +559,14 @@ fn draw_conversation_pane(
         };
         let head_text = if m.sent {
             if ts_label.is_empty() {
-                "you →".to_owned()
+                "you ↑".to_owned()
             } else {
-                format!("{ts_label}   you →")
+                format!("{ts_label}   you ↑")
             }
         } else if ts_label.is_empty() {
-            "← sim".to_owned()
+            "↓ sim".to_owned()
         } else {
-            format!("← sim   {ts_label}")
+            format!("↓ sim   {ts_label}")
         };
         let head_line = Line::styled(
             truncate_width(&head_text, usize::from(body_wrap_w)),
@@ -507,10 +577,10 @@ fn draw_conversation_pane(
             width,
             m.sent,
             is_sel,
-            focused,
             false,
             rail_fg,
             None,
+            Modifier::empty(),
             pal,
         ));
 
@@ -525,12 +595,25 @@ fn draw_conversation_pane(
                     width,
                     m.sent,
                     is_sel,
-                    focused,
                     true,
                     rail_fg,
                     row_bg,
+                    body_mod,
                     pal,
                 ));
+            }
+        }
+
+        let body_end = lines.len();
+        body_blocks.push((start, body_end));
+
+        if focused && is_sel && viewport >= 2 {
+            for (chip_line, row_hits) in build_msg_action_rows(width, m.sent, pal) {
+                let line_idx = lines.len();
+                lines.push(chip_line);
+                for (x0, x1, act) in row_hits {
+                    pending_action_hits.push((line_idx, x0, x1, act));
+                }
             }
         }
 
@@ -542,7 +625,6 @@ fn draw_conversation_pane(
     }
 
     let total = lines.len();
-    let viewport = usize::from(content.height);
     hits.msg_page = (order.len().min(viewport / 3)).max(1);
 
     if let Some(&(sel_start, sel_end)) = blocks.get(selected_idx) {
@@ -556,13 +638,20 @@ fn draw_conversation_pane(
     app.msg_scroll = app.msg_scroll.min(total.saturating_sub(viewport));
     let scroll = app.msg_scroll;
 
-    for (display_idx, (start, end)) in blocks.iter().enumerate() {
+    for (display_idx, (start, end)) in body_blocks.iter().enumerate() {
         let vis_start = (*start).max(scroll);
         let vis_end = (*end).min(scroll + viewport);
         if vis_start < vis_end {
             let y = content.y + (vis_start - scroll) as u16;
             let h = (vis_end - vis_start) as u16;
             hits.msg_hits.push(Rect::new(content.x, y, content.width, h), display_idx);
+        }
+    }
+    for (line_idx, x0, x1, act) in pending_action_hits {
+        if line_idx >= scroll && line_idx < scroll + viewport && x1 > x0 {
+            let y = content.y + (line_idx - scroll) as u16;
+            hits.msg_action_hits
+                .push(Rect::new(content.x + x0, y, x1 - x0, 1), act);
         }
     }
 
@@ -574,16 +663,94 @@ fn draw_conversation_pane(
     Some((content, scroll, total))
 }
 
+const MSG_ACTIONS: [(&str, MsgAction); 3] = [
+    ("y copy", MsgAction::Copy),
+    ("r reply", MsgAction::Reply),
+    ("Ctrl-D delete", MsgAction::Delete),
+];
+
+type ActionChipRow = (Line<'static>, Vec<(u16, u16, MsgAction)>);
+
+/// Render SealCrypt-style inverted small button chips directly underneath the
+/// focused message, wrapping whole chips onto multiple rows when narrow.
+fn build_msg_action_rows(width: u16, sent: bool, pal: &UiPalette) -> Vec<ActionChipRow> {
+    let total_w = usize::from(width);
+    let inner_w = total_w.saturating_sub(2).max(1);
+    let chip_style = pal.chip_style();
+
+    let mut rows: Vec<Vec<(String, usize, MsgAction)>> = Vec::new();
+    let mut cur: Vec<(String, usize, MsgAction)> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for (raw_label, action) in MSG_ACTIONS {
+        let padded = format!(" {raw_label} ");
+        let label = if display_width(&padded) <= inner_w {
+            padded
+        } else if display_width(raw_label) <= inner_w {
+            raw_label.to_owned()
+        } else {
+            truncate_width(raw_label, inner_w)
+        };
+        let lw = display_width(&label);
+        if lw == 0 {
+            continue;
+        }
+        let needed = if cur.is_empty() { lw } else { 1 + lw };
+        if !cur.is_empty() && cur_w + needed > inner_w {
+            rows.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if !cur.is_empty() {
+            cur_w += 1;
+        }
+        cur.push((label, lw, action));
+        cur_w += lw;
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+
+    rows.into_iter()
+        .map(|chips| {
+            let row_w: usize = chips.iter().map(|(_, w, _)| *w).sum::<usize>()
+                + chips.len().saturating_sub(1);
+            let start_col = if sent {
+                inner_w.saturating_sub(row_w)
+            } else {
+                2.min(total_w.saturating_sub(row_w))
+            };
+            let mut spans = Vec::with_capacity(chips.len() * 2 + 1);
+            let mut row_hits = Vec::with_capacity(chips.len());
+            if start_col > 0 {
+                spans.push(Span::raw(" ".repeat(start_col)));
+            }
+            let mut col = start_col;
+            for (idx, (label, lw, action)) in chips.into_iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::raw(" "));
+                    col += 1;
+                }
+                let x0 = col.min(total_w) as u16;
+                let x1 = col.saturating_add(lw).min(total_w) as u16;
+                spans.push(Span::styled(label, chip_style));
+                row_hits.push((x0, x1, action));
+                col += lw;
+            }
+            (Line::from(spans), row_hits)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pad_message_line(
     mut line: Line<'static>,
     width: u16,
     sent: bool,
     selected: bool,
-    focused: bool,
     is_body: bool,
     rail_fg: Color,
     row_bg: Option<Color>,
+    text_mod: Modifier,
     pal: &UiPalette,
 ) -> Line<'static> {
     let total_w = usize::from(width);
@@ -594,7 +761,7 @@ fn pad_message_line(
     let rail_glyph = if use_rail {
         if pal.is_256 && !palette::no_color() {
             "┃"
-        } else if focused {
+        } else if text_mod.contains(Modifier::REVERSED) {
             "›"
         } else {
             "│"
@@ -603,22 +770,19 @@ fn pad_message_line(
         " "
     };
 
-    let bg_style = match row_bg {
+    let mut bg_style = match row_bg {
         Some(bg) => Style::default().bg(bg),
         None => Style::default(),
     };
-    let mut text_mod = Modifier::empty();
-    if palette::no_color() && selected && focused && is_body {
-        text_mod |= Modifier::REVERSED | Modifier::BOLD;
-    } else if selected && focused && is_body && !pal.is_256 {
-        text_mod |= Modifier::BOLD;
+    if is_body && palette::no_color() && text_mod.contains(Modifier::REVERSED) {
+        bg_style = bg_style.add_modifier(text_mod);
     }
 
     for span in &mut line.spans {
         if let Some(bg) = row_bg {
             span.style = span.style.bg(bg);
         }
-        if !text_mod.is_empty() {
+        if is_body && !text_mod.is_empty() {
             span.style = span.style.add_modifier(text_mod);
         }
     }
@@ -747,28 +911,17 @@ fn draw_compact_status_or_hints(f: &mut Frame, app: &App, area: Rect, pal: &UiPa
     false
 }
 
-fn pane_hints(app: &App) -> (&'static str, String) {
-    let global = "q quit";
-    let pane = match app.focus {
-        Focus::Threads => {
-            "↑/↓ select · Tab pane · r reply · Ctrl-N new · Ctrl-R refresh · y copy".to_owned()
-        }
-        Focus::Conversation => {
-            let sort = if app.newest_first {
-                "s oldest"
-            } else {
-                "s newest"
-            };
-            format!("↑/↓ select · Tab pane · r reply · Ctrl-D delete · {sort} · Ctrl-R refresh · y copy")
-        }
-    };
-    (global, pane)
+fn pane_hints(_app: &App) -> (&'static str, &'static str) {
+    (
+        "q quit",
+        "↑/↓ select · Tab pane · s sort · Ctrl-N new · Ctrl-R refresh",
+    )
 }
 
 fn measure_hint_rows(app: &App, width: u16) -> u16 {
     let (global, pane) = pane_hints(app);
     let full_w = usize::from(width);
-    if display_width(global) + 2 + display_width(&pane) <= full_w {
+    if display_width(global) + 2 + display_width(pane) <= full_w {
         1
     } else {
         2
@@ -784,14 +937,14 @@ fn draw_hints_bar(f: &mut Frame, app: &App, area: Rect, pal: &UiPalette) -> HitM
     let gw = display_width(global);
     let full_w = usize::from(area.width);
 
-    if area.height >= 2 && gw + 2 + display_width(&pane) > full_w {
+    if area.height >= 2 && gw + 2 + display_width(pane) > full_w {
         // Put global hint on row 0 and wrap pane hints cleanly below it (no silent truncation).
         f.render_widget(
             Line::from(hint_spans(global, pal)),
             Rect::new(area.x, area.y, gw.min(full_w) as u16, 1),
         );
         let row1 = Rect::new(area.x, area.y + 1, area.width, 1);
-        let pane_shown = fit_hint_segments(&pane, full_w);
+        let pane_shown = fit_hint_segments(pane, full_w);
         if !pane_shown.is_empty() {
             f.render_widget(Line::from(hint_spans(&pane_shown, pal)), row1);
             hits.append(wrapped_hint_hits(
@@ -805,7 +958,7 @@ fn draw_hints_bar(f: &mut Frame, app: &App, area: Rect, pal: &UiPalette) -> HitM
 
     let min_gap = 2usize;
     let avail_pane = full_w.saturating_sub(gw + min_gap);
-    let pane_shown = fit_hint_segments(&pane, avail_pane);
+    let pane_shown = fit_hint_segments(pane, avail_pane);
     let pw = display_width(&pane_shown);
 
     f.render_widget(
@@ -973,7 +1126,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPal
             sent,
         } => {
             let (base, muted, accent) = modal_content_styles(Color::Red);
-            let dir = if *sent { "→ to" } else { "← from" };
+            let dir = if *sent { "↑ to" } else { "↓ from" };
             let mut lines = vec![
                 Line::styled(
                     format!("Delete SMS #{id} ({dir} {number})?"),
@@ -1142,40 +1295,197 @@ mod tests {
     }
 
     #[test]
+    fn uses_up_down_direction_arrows_and_shows_sort_headers_and_bottom_bar_split() {
+        palette::testing::with_no_color(false, || {
+            palette::testing::with_palette(true, TerminalTone::Dark, || {
+            let backend = Arc::new(StaticBackend(many_messages(4)));
+            let mut app = App::new(backend);
+            app.start_initial_load();
+            for _ in 0..50 {
+                app.tick(Instant::now());
+                if !app.worker.is_busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.focus = Focus::Conversation;
+            let mut term = Terminal::new(TestBackend::new(96, 20)).unwrap();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            let rows: Vec<String> = (0..20).map(|y| row_text(buf, y)).collect();
+            let joined = rows.join("\n");
+
+            // Direction arrows use ↑/↓, never →/←.
+            assert!(joined.contains("you ↑"), "missing sent arrow:\n{joined}");
+            assert!(joined.contains("↓ sim"), "missing received arrow:\n{joined}");
+            assert!(!joined.contains('→') && !joined.contains('←'), "leftover horizontal arrow:\n{joined}");
+
+            // Headers show sort direction clearly.
+            assert!(rows[0].contains("newest ▼"), "left header missing sort indicator: {:?}", rows[0]);
+            assert!(rows[0].contains("newest first ▼"), "right header missing sort indicator: {:?}", rows[0]);
+
+            // Bottom bar holds ONLY global/list-level shortcuts (no message-specific actions).
+            let footer = &rows[19];
+            assert!(footer.contains("q quit"), "{footer:?}");
+            assert!(footer.contains("s sort"), "{footer:?}");
+            assert!(footer.contains("Ctrl-N new"), "{footer:?}");
+            assert!(footer.contains("Ctrl-R refresh"), "{footer:?}");
+            assert!(!footer.contains("r reply"), "message action leaked to footer: {footer:?}");
+            assert!(!footer.contains("Ctrl-D delete"), "message action leaked to footer: {footer:?}");
+            assert!(!footer.contains("y copy"), "message action leaked to footer: {footer:?}");
+
+            // Inline SealCrypt-style chips appear directly under the focused message.
+            let pal = UiPalette::for_env(true, TerminalTone::Dark);
+            assert!(joined.contains(" y copy ") && joined.contains(" r reply ") && joined.contains(" Ctrl-D delete "), "{joined}");
+            let (copy_rect, _) = app
+                .frame
+                .msg_action_hits
+                .iter()
+                .find(|(_, act)| *act == MsgAction::Copy)
+                .expect("copy chip hit");
+            assert_eq!(buf[(copy_rect.x, copy_rect.y)].fg, pal.keycap_fg);
+            assert_eq!(buf[(copy_rect.x, copy_rect.y)].bg, pal.keycap_bg);
+
+            // Toggle sort order -> right header switches to oldest first ▲.
+            app.toggle_sort();
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = term.backend().buffer();
+            let header = row_text(buf, 0);
+            assert!(header.contains("oldest first ▲"), "{header:?}");
+
+            // When Threads pane is focused, inline message chips disappear and selection stays legible.
+            app.focus = Focus::Threads;
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            assert!(app.frame.msg_action_hits.iter().next().is_none());
+            // ConfirmDelete modal also uses ↑/↓ direction arrows.
+            app.modal = Some(ModalState::ConfirmDelete {
+                id: 2,
+                number: "10086".into(),
+                ts: "2026-12-01 10:02".into(),
+                snippet: "hi".into(),
+                sent: true,
+            });
+            term.draw(|f| draw(f, &mut app)).unwrap();
+            let modal_text = (0..20)
+                .map(|y| row_text(term.backend().buffer(), y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(modal_text.contains("↑ to 10086"), "{modal_text}");
+            assert!(!modal_text.contains('→') && !modal_text.contains('←'), "{modal_text}");
+            });
+        });
+    }
+
+    #[test]
+    fn selected_rows_keep_explicit_high_contrast_colors_and_full_no_color_reverse() {
+        let backend = Arc::new(StaticBackend(many_messages(2)));
+        let mut app = App::new(backend);
+        app.start_initial_load();
+        for _ in 0..50 {
+            app.tick(Instant::now());
+            if !app.worker.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        for is_256 in [true, false] {
+            for tone in [TerminalTone::Dark, TerminalTone::Light, TerminalTone::Unknown] {
+                palette::testing::with_palette(is_256, tone, || {
+                    palette::testing::with_no_color(false, || {
+                        let pal = UiPalette::for_env(is_256, tone);
+                        let mut term = Terminal::new(TestBackend::new(84, 16)).unwrap();
+                        app.focus = Focus::Threads;
+                        term.draw(|f| draw(f, &mut app)).unwrap();
+                        let buf = term.backend().buffer();
+                        // Focused left thread item and unfocused right message both use explicit selection bg/fg.
+                        let (t_rect, _) = app.frame.thread_hits.iter().next().unwrap();
+                        let (m_rect, _) = app.frame.msg_hits.iter().next().unwrap();
+                        let t_cell = &buf[(t_rect.x + 2, t_rect.y)];
+                        assert_eq!(t_cell.fg, pal.sel_fg);
+                        assert_eq!(t_cell.bg, pal.sel_bg);
+                        let m_cell = &buf[(m_rect.x + 2, m_rect.y + 1)];
+                        assert_eq!(m_cell.bg, pal.sel_bg_inactive);
+                        assert_ne!(m_cell.fg, pal.muted);
+                    });
+                });
+            }
+        }
+
+        // NO_COLOR: focused row reverses entire width including gap spaces.
+        palette::testing::with_palette(true, TerminalTone::Dark, || {
+            palette::testing::with_no_color(true, || {
+                let mut term = Terminal::new(TestBackend::new(84, 16)).unwrap();
+                app.focus = Focus::Threads;
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let (t_rect, _) = app.frame.thread_hits.iter().next().unwrap();
+                for x in t_rect.x..t_rect.right() {
+                    assert!(
+                        buf[(x, t_rect.y)].modifier.contains(Modifier::REVERSED),
+                        "expected full-width reverse at x={x} in NO_COLOR"
+                    );
+                }
+                app.focus = Focus::Conversation;
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let (m_rect, _) = app.frame.msg_hits.iter().next().unwrap();
+                for x in m_rect.x..m_rect.right() {
+                    assert!(
+                        buf[(x, m_rect.y + 1)].modifier.contains(Modifier::REVERSED),
+                        "expected full-width message body reverse at x={x} in NO_COLOR"
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
     fn tiny_terminal_draws_without_panicking_in_all_modes() {
         let backend = Arc::new(StaticBackend(many_messages(2)));
         let mut app = App::new(backend);
-        for (w, h) in [(10, 4), (24, 8), (53, 14), (80, 24)] {
-            for is_256 in [false, true] {
-                for no_color in [false, true] {
-                    palette::testing::with_palette(is_256, TerminalTone::Light, || {
-                        palette::testing::with_no_color(no_color, || {
-                            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-                            term.draw(|f| draw(f, &mut app)).unwrap();
-                            app.modal = Some(ModalState::Reply {
-                                number: "10086".into(),
-                                body: TextInput::new(),
-                                error: Some("err".into()),
+        app.start_initial_load();
+        for _ in 0..50 {
+            app.tick(Instant::now());
+            if !app.worker.is_busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for focus in [Focus::Threads, Focus::Conversation] {
+            app.focus = focus;
+            for (w, h) in [(10, 4), (24, 8), (53, 14), (80, 24)] {
+                for is_256 in [false, true] {
+                    for no_color in [false, true] {
+                        palette::testing::with_palette(is_256, TerminalTone::Light, || {
+                            palette::testing::with_no_color(no_color, || {
+                                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                                term.draw(|f| draw(f, &mut app)).unwrap();
+                                app.modal = Some(ModalState::Reply {
+                                    number: "10086".into(),
+                                    body: TextInput::new(),
+                                    error: Some("err".into()),
+                                });
+                                term.draw(|f| draw(f, &mut app)).unwrap();
+                                app.modal = Some(ModalState::New {
+                                    to: TextInput::new(),
+                                    body: TextInput::new(),
+                                    focus: NewField::To,
+                                    error: None,
+                                });
+                                term.draw(|f| draw(f, &mut app)).unwrap();
+                                app.modal = Some(ModalState::ConfirmDelete {
+                                    id: 1,
+                                    number: "10086".into(),
+                                    ts: "2026-12-01 10:01".into(),
+                                    snippet: "message number 1".into(),
+                                    sent: false,
+                                });
+                                term.draw(|f| draw(f, &mut app)).unwrap();
+                                app.modal = None;
                             });
-                            term.draw(|f| draw(f, &mut app)).unwrap();
-                            app.modal = Some(ModalState::New {
-                                to: TextInput::new(),
-                                body: TextInput::new(),
-                                focus: NewField::To,
-                                error: None,
-                            });
-                            term.draw(|f| draw(f, &mut app)).unwrap();
-                            app.modal = Some(ModalState::ConfirmDelete {
-                                id: 1,
-                                number: "10086".into(),
-                                ts: "2026-12-01 10:01".into(),
-                                snippet: "message number 1".into(),
-                                sent: false,
-                            });
-                            term.draw(|f| draw(f, &mut app)).unwrap();
-                            app.modal = None;
                         });
-                    });
+                    }
                 }
             }
         }

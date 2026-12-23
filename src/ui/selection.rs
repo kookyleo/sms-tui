@@ -7,7 +7,9 @@
 //! - `MouseUp` after dragging extracts pane-clamped text and copies it via a
 //!   local clipboard helper or OSC 52 (preferring OSC 52 over SSH).
 
+#[cfg(not(test))]
 use std::io::Write;
+#[cfg(not(test))]
 use std::process::{Command, Stdio};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -70,6 +72,15 @@ impl PaneSelection {
         )
     }
 
+    /// Return the currently selected text if a drag selection is visible and non-empty.
+    pub fn selected_text(&self) -> Option<String> {
+        if !self.is_visible() {
+            return None;
+        }
+        let text = self.extract_selected_text();
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Clear selection, panes, and cached buffer after a terminal resize.
     pub fn resized(&mut self) {
         self.clear();
@@ -116,6 +127,7 @@ impl PaneSelection {
     }
 
     /// Process a mouse event using the default clipboard backend.
+    #[cfg(not(test))]
     pub fn handle_mouse(&mut self, m: MouseEvent) -> MouseOutcome {
         self.handle_mouse_with(m, copy_to_clipboard)
     }
@@ -309,6 +321,7 @@ pub fn osc52_sequence(bytes: &[u8]) -> String {
     format!("\x1b]52;c;{}\x07", base64_encode(bytes))
 }
 
+#[cfg(not(test))]
 fn try_local_clipboard(bytes: &[u8]) -> bool {
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &[]),
@@ -338,6 +351,7 @@ fn try_local_clipboard(bytes: &[u8]) -> bool {
 }
 
 /// Write `bytes` to the system clipboard (local helper off SSH, OSC 52 fallback / SSH).
+#[cfg(not(test))]
 pub fn copy_to_clipboard(bytes: &[u8]) -> bool {
     let over_ssh =
         std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();

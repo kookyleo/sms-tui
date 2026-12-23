@@ -207,7 +207,71 @@ pub fn parse_sms(id: u32, output: &str) -> Option<Msg> {
     })
 }
 
-/// Group raw messages into threads sorted by most recent SMS storage id.
+/// Assign a transitive effective timestamp key to each message by carrying
+/// forward the latest known timestamp seen at or before each storage id.
+/// Sent messages lack modem timestamps, so this keeps a newly sent reply
+/// ordered after earlier received messages while allowing newer timestamps
+/// (e.g. after SIM re-indexing) to bubble threads to the top.
+fn effective_timestamps(msgs: &[&Msg]) -> HashMap<u32, String> {
+    let mut by_id: Vec<(u32, &str)> = msgs.iter().map(|m| (m.id, m.ts.as_str())).collect();
+    by_id.sort_unstable_by_key(|&(id, _)| id);
+
+    let mut latest = "";
+    let mut out = HashMap::with_capacity(by_id.len());
+    for (id, ts) in by_id {
+        if !ts.is_empty() {
+            if ts > latest {
+                latest = ts;
+            }
+            out.insert(id, ts.to_owned());
+        } else {
+            out.insert(id, latest.to_owned());
+        }
+    }
+    out
+}
+
+/// Sort messages within each thread chronologically (oldest first) and sort
+/// threads reverse-chronologically (newest message at the top).
+pub fn sort_threads(threads: &mut [Thread]) {
+    let all_msgs: Vec<&Msg> = threads.iter().flat_map(|t| t.messages.iter()).collect();
+    let eff = effective_timestamps(&all_msgs);
+
+    let mut thread_keys: HashMap<usize, (String, u32)> = HashMap::with_capacity(threads.len());
+    for (idx, t) in threads.iter_mut().enumerate() {
+        t.messages.sort_by(|a, b| {
+            let a_ts = eff.get(&a.id).map(String::as_str).unwrap_or(a.ts.as_str());
+            let b_ts = eff.get(&b.id).map(String::as_str).unwrap_or(b.ts.as_str());
+            (a_ts, a.id).cmp(&(b_ts, b.id))
+        });
+        t.last_id = t.messages.iter().map(|m| m.id).max().unwrap_or(0);
+        let key = t
+            .messages
+            .last()
+            .map(|m| {
+                let ts = eff.get(&m.id).cloned().unwrap_or_else(|| m.ts.clone());
+                (ts, m.id)
+            })
+            .unwrap_or_default();
+        thread_keys.insert(idx, key);
+    }
+
+    let mut order: Vec<usize> = (0..threads.len()).collect();
+    order.sort_by(|&a, &b| thread_keys[&b].cmp(&thread_keys[&a]));
+
+    let mut sorted = Vec::with_capacity(threads.len());
+    let mut slots: Vec<Option<Thread>> = threads.iter().cloned().map(Some).collect();
+    for idx in order {
+        if let Some(t) = slots[idx].take() {
+            sorted.push(t);
+        }
+    }
+    for (dst, src) in threads.iter_mut().zip(sorted) {
+        *dst = src;
+    }
+}
+
+/// Group raw messages into threads sorted by latest message time (newest at top).
 pub fn group_threads(mut msgs: Vec<Msg>) -> Vec<Thread> {
     msgs.retain(|m| !m.text.trim().is_empty() || m.sent);
     msgs.retain(|m| !m.number.is_empty());
@@ -219,8 +283,7 @@ pub fn group_threads(mut msgs: Vec<Msg>) -> Vec<Thread> {
 
     let mut threads: Vec<Thread> = map
         .into_iter()
-        .map(|(number, mut messages)| {
-            messages.sort_by(|a, b| (a.ts.as_str(), a.id).cmp(&(b.ts.as_str(), b.id)));
+        .map(|(number, messages)| {
             let last_id = messages.iter().map(|m| m.id).max().unwrap_or(0);
             Thread {
                 number,
@@ -229,7 +292,7 @@ pub fn group_threads(mut msgs: Vec<Msg>) -> Vec<Thread> {
             }
         })
         .collect();
-    threads.sort_by_key(|t| std::cmp::Reverse(t.last_id));
+    sort_threads(&mut threads);
     threads
 }
 
@@ -356,10 +419,15 @@ pub fn cmd_check() -> Result<(), String> {
 pub fn cmd_list() -> Result<(), String> {
     let loaded = load_from_modem()?;
     let mut msgs: Vec<&Msg> = loaded.threads.iter().flat_map(|t| &t.messages).collect();
-    msgs.sort_by(|a, b| (b.ts.as_str(), b.id).cmp(&(a.ts.as_str(), a.id)));
+    let eff = effective_timestamps(&msgs);
+    msgs.sort_by(|a, b| {
+        let a_ts = eff.get(&a.id).map(String::as_str).unwrap_or(a.ts.as_str());
+        let b_ts = eff.get(&b.id).map(String::as_str).unwrap_or(b.ts.as_str());
+        (b_ts, b.id).cmp(&(a_ts, a.id))
+    });
     let mut buf = String::new();
     for m in msgs {
-        let dir = if m.sent { ">>" } else { "<<" };
+        let dir = if m.sent { "↑" } else { "↓" };
         let one_line = m.text.replace('\n', " ↵ ");
         buf.push_str(&format!(
             "{:<4} {dir} {:<22} {:<20} {}\n",
@@ -429,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_and_sorts_threads_by_latest_id() {
+    fn groups_and_sorts_threads_by_latest_message_time_and_bubbles_new_messages() {
         let msgs = vec![
             Msg { id: 1, number: "10086".into(), ts: "2026-12-01 10:00".into(), text: "old".into(), sent: false },
             Msg { id: 2, number: "10010".into(), ts: "2026-12-01 11:00".into(), text: "hi".into(), sent: false },
@@ -438,11 +506,64 @@ mod tests {
         ];
         let threads = group_threads(msgs);
         assert_eq!(threads.len(), 2);
+        // Sent reply id=3 (no modem timestamp) inherits latest timestamp at id<=3 and sorts newest.
         assert_eq!(threads[0].number, "10086");
         assert_eq!(threads[0].last_id, 3);
+        assert_eq!(threads[0].messages.last().unwrap().id, 3);
         assert_eq!(threads[1].number, "10010");
         assert_eq!(view_order(3, true), vec![2, 1, 0]);
         assert_eq!(view_order(3, false), vec![0, 1, 2]);
+
+        // Even with a recycled lower storage id, a strictly newer timestamp bubbles to the top.
+        let reindexed = vec![
+            Msg { id: 9, number: "10086".into(), ts: "2026-12-01 10:00".into(), text: "older".into(), sent: false },
+            Msg { id: 2, number: "10010".into(), ts: "2026-12-02 09:00".into(), text: "brand new".into(), sent: false },
+        ];
+        let threads = group_threads(reindexed);
+        assert_eq!(threads[0].number, "10010");
+        assert_eq!(threads[1].number, "10086");
+    }
+
+    #[test]
+    fn sort_threads_reorders_unsorted_threads_and_messages() {
+        let mut threads = vec![
+            Thread {
+                number: "10010".into(),
+                last_id: 1,
+                messages: vec![Msg {
+                    id: 1,
+                    number: "10010".into(),
+                    ts: "2026-12-01 09:00".into(),
+                    text: "early".into(),
+                    sent: false,
+                }],
+            },
+            Thread {
+                number: "10086".into(),
+                last_id: 1,
+                messages: vec![
+                    Msg {
+                        id: 5,
+                        number: "10086".into(),
+                        ts: "2026-12-01 12:00".into(),
+                        text: "latest".into(),
+                        sent: false,
+                    },
+                    Msg {
+                        id: 4,
+                        number: "10086".into(),
+                        ts: "2026-12-01 10:00".into(),
+                        text: "earlier".into(),
+                        sent: false,
+                    },
+                ],
+            },
+        ];
+        sort_threads(&mut threads);
+        assert_eq!(threads[0].number, "10086");
+        assert_eq!(threads[0].last_id, 5);
+        assert_eq!(threads[0].messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(threads[1].number, "10010");
     }
 
     #[test]

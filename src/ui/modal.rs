@@ -151,8 +151,8 @@ pub fn modal_content_width(bounds: Rect, max_width: u16) -> u16 {
 pub fn modal_content_styles(accent: Color) -> (Style, Style, Style) {
     let pal = UiPalette::current();
     (
-        Style::default().fg(pal.ink),
-        Style::default().fg(pal.muted),
+        Style::default().fg(pal.surface_ink),
+        Style::default().fg(pal.surface_muted),
         Style::default().fg(pal.accent_for(accent)),
     )
 }
@@ -165,7 +165,7 @@ pub fn draw_dialog(
     keys: &str,
     cursor: Option<ModalCursor>,
 ) -> PaintedModal {
-    let muted = Style::default().fg(UiPalette::current().muted);
+    let muted = Style::default().fg(UiPalette::current().surface_muted);
     modal.footer.push(Line::styled(keys.to_owned(), muted));
     paint(f, bounds, modal, keys, cursor)
 }
@@ -234,9 +234,9 @@ fn paint(
     let layout = layout_modal(bounds, &modal, &pal);
     let popup = layout.popup;
     let surface = if use_card {
-        Style::default().fg(pal.ink).bg(pal.surface_elevated)
+        Style::default().fg(pal.surface_ink).bg(pal.surface_elevated)
     } else {
-        Style::default().fg(pal.ink).bg(Color::Reset)
+        Style::default().fg(pal.surface_ink).bg(Color::Reset)
     };
 
     let screen = f.area();

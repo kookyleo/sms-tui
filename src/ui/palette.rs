@@ -95,13 +95,25 @@ pub struct UiPalette {
     pub tone: TerminalTone,
     pub surface_subtle: Color,
     pub surface_elevated: Color,
+    pub surface_ink: Color,
+    pub surface_muted: Color,
     pub shadow: Color,
     pub ink: Color,
     pub muted: Color,
     pub divider: Color,
     pub accent: Color,
+    pub sel_fg: Color,
     pub sel_bg: Color,
+    pub sel_sec_fg: Color,
+    pub sel_sent_fg: Color,
+    pub sel_rail_fg: Color,
+    pub sel_fg_inactive: Color,
     pub sel_bg_inactive: Color,
+    pub sel_sec_fg_inactive: Color,
+    pub sel_sent_fg_inactive: Color,
+    pub sel_rail_fg_inactive: Color,
+    pub keycap_fg: Color,
+    pub keycap_bg: Color,
     pub ok_fg: Color,
     pub ok_bg: Color,
     pub warn_fg: Color,
@@ -126,22 +138,32 @@ impl UiPalette {
     /// Deterministic palette constructor for explicit color modes and tests.
     pub fn for_env(is_256: bool, tone: TerminalTone) -> Self {
         if !is_256 {
-            let (sel_bg, sel_bg_inactive) = match tone {
-                TerminalTone::Dark => (Color::Blue, Color::DarkGray),
-                TerminalTone::Light | TerminalTone::Unknown => (Color::Gray, Color::Reset),
-            };
+            // Pair explicit fg/bg on every selection state so dark, light, and
+            // unknown 16-color terminals remain legible without relying on default fg.
             return Self {
                 is_256: false,
                 tone,
                 surface_subtle: Color::Reset,
                 surface_elevated: Color::Reset,
+                surface_ink: Color::Reset,
+                surface_muted: Color::DarkGray,
                 shadow: Color::DarkGray,
                 ink: Color::Reset,
                 muted: Color::DarkGray,
                 divider: Color::DarkGray,
                 accent: Color::Cyan,
-                sel_bg,
-                sel_bg_inactive,
+                sel_fg: Color::White,
+                sel_bg: Color::Blue,
+                sel_sec_fg: Color::White,
+                sel_sent_fg: Color::LightYellow,
+                sel_rail_fg: Color::LightCyan,
+                sel_fg_inactive: Color::Black,
+                sel_bg_inactive: Color::Gray,
+                sel_sec_fg_inactive: Color::Black,
+                sel_sent_fg_inactive: Color::Black,
+                sel_rail_fg_inactive: Color::Blue,
+                keycap_fg: Color::Reset,
+                keycap_bg: Color::Reset,
                 ok_fg: Color::Green,
                 ok_bg: Color::Reset,
                 warn_fg: Color::Yellow,
@@ -155,22 +177,30 @@ impl UiPalette {
         }
 
         match tone {
-            // Unknown defaults to Dark only? No, wait: SealCrypt uses Light/Unknown
-            // with high-contrast charcoal ink, OR safe Dark/Light? Keep SealCrypt's exact tokens
-            // for Dark and Light, and for Unknown use a terminal-default-friendly scheme
-            // whose `ink` is `Color::Reset` (readable on both dark and light backgrounds).
             TerminalTone::Dark => Self {
                 is_256: true,
                 tone,
                 surface_subtle: Color::Indexed(234),
                 surface_elevated: Color::Indexed(236),
+                surface_ink: Color::Indexed(255),
+                surface_muted: Color::Indexed(249),
                 shadow: Color::Indexed(232),
                 ink: Color::Indexed(255),
-                muted: Color::Indexed(245),
-                divider: Color::Indexed(238),
+                muted: Color::Indexed(249),
+                divider: Color::Indexed(240),
                 accent: Color::Indexed(75),
-                sel_bg: Color::Indexed(237),
-                sel_bg_inactive: Color::Indexed(235),
+                sel_fg: Color::Indexed(231),
+                sel_bg: Color::Indexed(239),
+                sel_sec_fg: Color::Indexed(252),
+                sel_sent_fg: Color::Indexed(157),
+                sel_rail_fg: Color::Indexed(117),
+                sel_fg_inactive: Color::Indexed(254),
+                sel_bg_inactive: Color::Indexed(237),
+                sel_sec_fg_inactive: Color::Indexed(250),
+                sel_sent_fg_inactive: Color::Indexed(157),
+                sel_rail_fg_inactive: Color::Indexed(250),
+                keycap_fg: Color::Indexed(234),
+                keycap_bg: Color::Indexed(250),
                 ok_fg: Color::Indexed(114),
                 ok_bg: Color::Indexed(22),
                 warn_fg: Color::Indexed(221),
@@ -186,35 +216,62 @@ impl UiPalette {
                 tone,
                 surface_subtle: Color::Indexed(255),
                 surface_elevated: Color::Indexed(254),
+                surface_ink: Color::Indexed(234),
+                surface_muted: Color::Indexed(240),
                 shadow: Color::Indexed(246),
-                ink: Color::Indexed(235),
-                muted: Color::Indexed(243),
-                divider: Color::Indexed(251),
+                ink: Color::Indexed(234),
+                muted: Color::Indexed(240),
+                divider: Color::Indexed(249),
                 accent: Color::Indexed(24),
+                sel_fg: Color::Indexed(232),
                 sel_bg: Color::Indexed(252),
+                sel_sec_fg: Color::Indexed(237),
+                sel_sent_fg: Color::Indexed(22),
+                sel_rail_fg: Color::Indexed(24),
+                sel_fg_inactive: Color::Indexed(234),
                 sel_bg_inactive: Color::Indexed(254),
-                ok_fg: Color::Indexed(28),
+                sel_sec_fg_inactive: Color::Indexed(239),
+                sel_sent_fg_inactive: Color::Indexed(22),
+                sel_rail_fg_inactive: Color::Indexed(239),
+                keycap_fg: Color::Indexed(255),
+                keycap_bg: Color::Indexed(238),
+                ok_fg: Color::Indexed(22),
                 ok_bg: Color::Indexed(194),
-                warn_fg: Color::Indexed(130),
+                warn_fg: Color::Indexed(94),
                 warn_bg: Color::Indexed(230),
-                fail_fg: Color::Indexed(160),
+                fail_fg: Color::Indexed(124),
                 fail_bg: Color::Indexed(224),
                 info_fg: Color::Indexed(24),
                 info_bg: Color::Indexed(195),
                 sent_fg: Color::Indexed(28),
             },
+            // When COLORFGBG is unset, keep plain-canvas ink at Color::Reset so
+            // both dark and light themes stay readable, while pairing explicit
+            // high-contrast fg/bg on selections, modals, chips, and toasts.
             TerminalTone::Unknown => Self {
                 is_256: true,
                 tone,
                 surface_subtle: Color::Indexed(235),
                 surface_elevated: Color::Indexed(236),
+                surface_ink: Color::Indexed(255),
+                surface_muted: Color::Indexed(249),
                 shadow: Color::Indexed(232),
-                ink: Color::Indexed(253),
-                muted: Color::Indexed(245),
+                ink: Color::Reset,
+                muted: Color::Indexed(244),
                 divider: Color::Indexed(240),
                 accent: Color::Indexed(75),
-                sel_bg: Color::Indexed(237),
-                sel_bg_inactive: Color::Indexed(235),
+                sel_fg: Color::Indexed(231),
+                sel_bg: Color::Indexed(24),
+                sel_sec_fg: Color::Indexed(254),
+                sel_sent_fg: Color::Indexed(194),
+                sel_rail_fg: Color::Indexed(231),
+                sel_fg_inactive: Color::Indexed(255),
+                sel_bg_inactive: Color::Indexed(238),
+                sel_sec_fg_inactive: Color::Indexed(252),
+                sel_sent_fg_inactive: Color::Indexed(157),
+                sel_rail_fg_inactive: Color::Indexed(252),
+                keycap_fg: Color::Indexed(234),
+                keycap_bg: Color::Indexed(250),
                 ok_fg: Color::Indexed(114),
                 ok_bg: Color::Indexed(22),
                 warn_fg: Color::Indexed(221),
@@ -238,7 +295,7 @@ impl UiPalette {
             Color::Green => self.ok_fg,
             Color::Red => self.fail_fg,
             Color::Cyan => self.accent,
-            Color::Reset | Color::White => self.ink,
+            Color::Reset | Color::White => self.surface_ink,
             other => other,
         }
     }
@@ -253,22 +310,55 @@ impl UiPalette {
             };
         }
         if focused {
+            let style = Style::default().fg(self.sel_fg).bg(self.sel_bg);
             if self.is_256 {
-                Style::default().fg(self.ink).bg(self.sel_bg)
+                style
             } else {
-                let fg = match self.tone {
-                    TerminalTone::Dark => Color::White,
-                    TerminalTone::Light | TerminalTone::Unknown => Color::Black,
-                };
-                Style::default()
-                    .fg(fg)
-                    .bg(self.sel_bg)
-                    .add_modifier(Modifier::BOLD)
+                style.add_modifier(Modifier::BOLD)
             }
-        } else if self.is_256 {
-            Style::default().fg(self.muted).bg(self.sel_bg_inactive)
         } else {
-            Style::default().add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(self.sel_fg_inactive)
+                .bg(self.sel_bg_inactive)
+        }
+    }
+
+    /// High-contrast secondary text (timestamps/snippets) on a selected row.
+    pub fn selected_secondary_fg(&self, focused: bool) -> Color {
+        if focused {
+            self.sel_sec_fg
+        } else {
+            self.sel_sec_fg_inactive
+        }
+    }
+
+    /// High-contrast outgoing-message foreground on a selected row.
+    pub fn selected_sent_fg(&self, focused: bool) -> Color {
+        if focused {
+            self.sel_sent_fg
+        } else {
+            self.sel_sent_fg_inactive
+        }
+    }
+
+    /// High-contrast rail glyph foreground on a selected row.
+    pub fn selected_rail_fg(&self, focused: bool) -> Color {
+        if focused {
+            self.sel_rail_fg
+        } else {
+            self.sel_rail_fg_inactive
+        }
+    }
+
+    /// SealCrypt-style inverted button chip style for inline per-message actions.
+    pub fn chip_style(&self) -> Style {
+        if no_color() || !self.is_256 {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.keycap_fg)
+                .bg(self.keycap_bg)
+                .add_modifier(Modifier::BOLD)
         }
     }
 }
@@ -399,6 +489,136 @@ mod tests {
         assert!(dark.is_256 && light.is_256 && !basic.is_256);
         assert_ne!(dark.surface_elevated, light.surface_elevated);
         assert_eq!(basic.surface_elevated, Color::Reset);
+    }
+
+    fn xterm_rgb(color: Color) -> Option<(u8, u8, u8)> {
+        let idx = match color {
+            Color::Black => 0,
+            Color::Red => 1,
+            Color::Green => 2,
+            Color::Yellow => 3,
+            Color::Blue => 4,
+            Color::Magenta => 5,
+            Color::Cyan => 6,
+            Color::Gray => 7,
+            Color::DarkGray => 8,
+            Color::LightRed => 9,
+            Color::LightGreen => 10,
+            Color::LightYellow => 11,
+            Color::LightBlue => 12,
+            Color::LightMagenta => 13,
+            Color::LightCyan => 14,
+            Color::White => 15,
+            Color::Indexed(i) => i,
+            _ => return None,
+        };
+        if idx < 16 {
+            const TABLE: [(u8, u8, u8); 16] = [
+                (0, 0, 0),
+                (128, 0, 0),
+                (0, 128, 0),
+                (128, 128, 0),
+                (0, 0, 128),
+                (128, 0, 128),
+                (0, 128, 128),
+                (192, 192, 192),
+                (128, 128, 128),
+                (255, 0, 0),
+                (0, 255, 0),
+                (255, 255, 0),
+                (0, 0, 255),
+                (255, 0, 255),
+                (0, 255, 255),
+                (255, 255, 255),
+            ];
+            return Some(TABLE[usize::from(idx)]);
+        }
+        if idx < 232 {
+            const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let i = usize::from(idx - 16);
+            return Some((STEPS[i / 36], STEPS[(i / 6) % 6], STEPS[i % 6]));
+        }
+        let v = 8 + (idx - 232) * 10;
+        Some((v, v, v))
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f64 {
+        let rel_lum = |(r, g, b): (u8, u8, u8)| {
+            let chan = |c: u8| {
+                let s = f64::from(c) / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+        };
+        let l1 = rel_lum(xterm_rgb(fg).expect("explicit fg color"));
+        let l2 = rel_lum(xterm_rgb(bg).expect("explicit bg color"));
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn selection_modal_chip_and_toast_meet_wcag_aa_contrast_in_every_palette() {
+        testing::with_no_color(false, || {
+            for is_256 in [true, false] {
+                for tone in [TerminalTone::Dark, TerminalTone::Light, TerminalTone::Unknown] {
+                    let pal = UiPalette::for_env(is_256, tone);
+                    for focused in [true, false] {
+                        let sel = pal.selected_style(focused);
+                        let fg = sel.fg.expect("selection must set explicit fg");
+                        let bg = sel.bg.expect("selection must set explicit bg");
+                        let ratio = contrast_ratio(fg, bg);
+                        assert!(
+                            ratio >= 7.0,
+                            "selection primary contrast too low ({ratio:.2}:1) for is_256={is_256} tone={tone:?} focused={focused}: {fg:?} on {bg:?}"
+                        );
+                        for (label, c) in [
+                            ("secondary", pal.selected_secondary_fg(focused)),
+                            ("sent", pal.selected_sent_fg(focused)),
+                            ("rail", pal.selected_rail_fg(focused)),
+                        ] {
+                            let r = contrast_ratio(c, bg);
+                            assert!(
+                                r >= 4.5,
+                                "selection {label} contrast too low ({r:.2}:1) for is_256={is_256} tone={tone:?} focused={focused}: {c:?} on {bg:?}"
+                            );
+                        }
+                    }
+
+                    if is_256 {
+                        let chip = pal.chip_style();
+                        let chip_r = contrast_ratio(chip.fg.unwrap(), chip.bg.unwrap());
+                        assert!(chip_r >= 7.0, "chip contrast {chip_r:.2}:1 for {tone:?}");
+                        let modal_ink_r = contrast_ratio(pal.surface_ink, pal.surface_elevated);
+                        assert!(modal_ink_r >= 7.0, "modal ink contrast {modal_ink_r:.2}:1 for {tone:?}");
+                        let modal_muted_r = contrast_ratio(pal.surface_muted, pal.surface_elevated);
+                        assert!(modal_muted_r >= 4.5, "modal muted contrast {modal_muted_r:.2}:1 for {tone:?}");
+                        for (name, tfg, tbg) in [
+                            ("ok", pal.ok_fg, pal.ok_bg),
+                            ("warn", pal.warn_fg, pal.warn_bg),
+                            ("fail", pal.fail_fg, pal.fail_bg),
+                            ("info", pal.info_fg, pal.info_bg),
+                        ] {
+                            let tr = contrast_ratio(tfg, tbg);
+                            assert!(tr >= 4.5, "toast {name} contrast {tr:.2}:1 for {tone:?}");
+                        }
+                    } else {
+                        assert!(pal.chip_style().add_modifier.contains(Modifier::REVERSED));
+                    }
+                }
+            }
+        });
+
+        testing::with_no_color(true, || {
+            let pal = UiPalette::for_env(true, TerminalTone::Dark);
+            assert!(pal.selected_style(true).add_modifier.contains(Modifier::REVERSED));
+            assert!(pal.selected_style(false).add_modifier.contains(Modifier::BOLD));
+            assert!(!pal.selected_style(false).add_modifier.contains(Modifier::REVERSED));
+            assert!(pal.chip_style().add_modifier.contains(Modifier::REVERSED));
+        });
     }
 
     #[test]

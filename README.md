@@ -11,8 +11,9 @@ through `mmcli`; no daemons of its own.
 
 ## Features
 
-- Two-pane TUI: **conversations on the left** (grouped by sender),
-  **thread on the right** (received `←` left-aligned, sent `→` right-aligned)
+- Two-pane TUI: **conversations on the left** (grouped by sender, always newest first `▼` so new messages bubble to the top),
+  **thread on the right** (received `↓` left-aligned, sent `↑` right-aligned; defaults to newest first `▼`)
+- **Inline contextual action chips** under the focused message (`y copy`, `r reply`, `Ctrl-D delete`) — clickable with the mouse or triggered by keyboard; the bottom bar keeps global and list-level shortcuts only
 - **Inline reply / compose popup** (no separate window, no pager)
 - Delete a message (`Ctrl-D`)
 - Desktop notifications for new SMS:
@@ -52,13 +53,18 @@ TUI keys:
 | Up/Down, `j`/`k`, wheel | move within the focused pane |
 | `PgUp`/`PgDn`, `Home`/`End`, `g`/`G` | page or jump within the focused pane |
 | `Tab` / `Shift-Tab`, Left/Right, `h`/`l` | switch between conversation list and thread |
-| `s` | toggle newest-first / chronological order (thread pane) |
+| `s` | toggle message order: newest first (`▼`) / oldest first (`▲`) from either pane |
 | `Ctrl-R` / `F5` | manual refresh (runs in background) |
-| `Enter` / `r` | reply popup (to selected conversation) |
+| `Enter` / `r` | reply popup (to selected conversation; also inline chip under focused message) |
 | `Ctrl-N` | new message popup (`To` + `Message` fields) |
-| `Ctrl-D` | delete selected message with confirmation (thread pane) |
-| `y` / mouse drag | copy selected message/number or pane-scoped text |
+| `Ctrl-D` | delete selected message with confirmation (thread pane; also inline chip) |
+| `y` / mouse drag | copy active mouse selection; otherwise phone number (left pane) or message body (right pane; also inline chip) |
 | `q` / `Esc` | quit (`Esc` closes popup or clears selection first) |
+
+The bottom shortcut bar shows global and list-level keys only (`q quit`,
+`↑/↓ select`, `Tab pane`, `s sort`, `Ctrl-N new`, `Ctrl-R refresh`).
+Message-specific actions (`y copy`, `r reply`, `Ctrl-D delete`) render as
+clickable button chips directly beneath the focused message.
 
 Background notification units (optional, user scope): see
 `contrib/` for `sms.timer`, `sms.service` and `sms-listener.service`.

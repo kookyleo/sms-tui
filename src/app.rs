@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::modem::{LoadResult, Msg, SmsBackend, Thread, view_order};
+use crate::modem::{LoadResult, Msg, SmsBackend, Thread, sort_threads, view_order};
 use crate::ui::modal::HitMap;
-use crate::ui::selection::{MouseOutcome, PaneSelection, copy_to_clipboard};
+use crate::ui::selection::{MouseOutcome, PaneSelection};
+#[cfg(not(test))]
+use crate::ui::selection::copy_to_clipboard;
 use crate::worker::{MutationKind, Worker, WorkerEvent};
 
 /// Auto-refresh interval for background polling.
@@ -185,13 +187,24 @@ pub struct Toast {
     pub shown_at: Instant,
 }
 
+/// Contextual inline action buttons shown directly beneath the focused message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsgAction {
+    Copy,
+    Reply,
+    Delete,
+}
+
 /// Geometry and click hit targets captured from the most recently drawn frame.
 #[derive(Clone, Debug, Default)]
 pub struct FrameHits {
+    pub left_pane_area: Rect,
+    pub right_pane_area: Rect,
     pub left_pane: Rect,
     pub right_pane: Rect,
     pub thread_hits: HitMap<usize>,
     pub msg_hits: HitMap<usize>,
+    pub msg_action_hits: HitMap<MsgAction>,
     pub hint_hits: HitMap<KeyCode>,
     pub modal_hits: HitMap<KeyCode>,
     pub thread_page: usize,
@@ -220,6 +233,8 @@ pub struct App {
     pub worker: Worker,
     pub selection: PaneSelection,
     pub frame: FrameHits,
+    #[cfg(test)]
+    pub copy_log: Vec<String>,
 }
 
 impl App {
@@ -246,6 +261,8 @@ impl App {
             worker: Worker::new(backend),
             selection: PaneSelection::new(),
             frame: FrameHits::default(),
+            #[cfg(test)]
+            copy_log: Vec::new(),
         }
     }
 
@@ -480,11 +497,13 @@ impl App {
         }
     }
 
-    /// Replace threads while preserving selected thread number and message id.
-    fn apply_loaded(&mut self, loaded: LoadResult) {
+    /// Replace threads (re-sorted newest first by latest message time) while
+    /// preserving the selected thread number and message id.
+    fn apply_loaded(&mut self, mut loaded: LoadResult) {
         let prev_number = self.thread().map(|t| t.number.clone());
         let prev_msg_id = self.selected_msg_id();
 
+        sort_threads(&mut loaded.threads);
         self.modem = Some(loaded.modem);
         self.threads = loaded.threads;
         self.has_loaded = true;
@@ -505,11 +524,7 @@ impl App {
             }
         }
         self.ti = self.ti.min(self.threads.len().saturating_sub(1));
-        self.mi = self.mi.min(
-            self.thread()
-                .map(|t| t.messages.len().saturating_sub(1))
-                .unwrap_or(0),
-        );
+        self.restore_msg_selection(None);
     }
 
     fn remember_msg_selection(&mut self) {
@@ -586,6 +601,13 @@ impl App {
             return;
         }
         let had_selection = self.selection.is_visible();
+        let selected_text = if self.modal.is_none()
+            && matches!((k.modifiers, k.code), (KeyModifiers::NONE, KeyCode::Char('y')))
+        {
+            self.selection.selected_text()
+        } else {
+            None
+        };
         self.selection.clear();
 
         if self.modal.is_some() {
@@ -608,22 +630,20 @@ impl App {
                 self.request_refresh(true);
             }
             (KeyModifiers::NONE, KeyCode::Char('s')) => {
-                if self.focus == Focus::Conversation {
-                    self.toggle_sort();
-                    let label = if self.newest_first {
-                        "order: newest first"
-                    } else {
-                        "order: chronological"
-                    };
-                    self.show_toast(ToastKind::Info, label, now);
-                }
+                self.toggle_sort();
+                let label = if self.newest_first {
+                    "Messages: newest first ▼"
+                } else {
+                    "Messages: oldest first ▲"
+                };
+                self.show_toast(ToastKind::Info, label, now);
             }
             (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
                 if self.focus == Focus::Conversation {
                     self.open_delete_modal();
                 }
             }
-            (KeyModifiers::NONE, KeyCode::Char('y')) => self.copy_selected(now),
+            (KeyModifiers::NONE, KeyCode::Char('y')) => self.copy_selected(selected_text, now),
             (KeyModifiers::NONE, KeyCode::Tab) | (KeyModifiers::SHIFT, KeyCode::BackTab) => {
                 self.toggle_focus();
             }
@@ -883,20 +903,79 @@ impl App {
         self.modal = Some(modal);
     }
 
-    fn copy_selected(&mut self, now: Instant) {
-        let text = match self.focus {
-            Focus::Threads => self.thread().map(|t| t.number.clone()),
-            Focus::Conversation => self.selected_msg().map(|m| m.text.clone()),
-        };
-        if let Some(t) = text {
-            if !t.is_empty() {
-                let len = t.chars().count();
-                if copy_to_clipboard(t.as_bytes()) {
-                    self.show_toast(ToastKind::Ok, format!("✓ copied {len} chars"), now);
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        #[cfg(test)]
+        {
+            self.copy_log.push(text.to_owned());
+            true
+        }
+        #[cfg(not(test))]
+        {
+            copy_to_clipboard(text.as_bytes())
+        }
+    }
+
+    fn copy_selected(&mut self, selected_text: Option<String>, now: Instant) {
+        if let Some(sel) = selected_text {
+            let len = sel.chars().count();
+            if self.write_clipboard(&sel) {
+                self.show_toast(
+                    ToastKind::Ok,
+                    format!("✓ Copied selection ({len} chars)"),
+                    now,
+                );
+            } else {
+                self.show_toast(ToastKind::Error, "✗ clipboard copy failed", now);
+            }
+            return;
+        }
+        match self.focus {
+            Focus::Threads => {
+                let Some(num) = self.thread().map(|t| t.number.clone()) else {
+                    return;
+                };
+                if num.is_empty() {
+                    self.show_toast(ToastKind::Warn, "! number is empty", now);
+                    return;
+                }
+                if self.write_clipboard(&num) {
+                    self.show_toast(ToastKind::Ok, format!("✓ Copied number: {num}"), now);
                 } else {
                     self.show_toast(ToastKind::Error, "✗ clipboard copy failed", now);
                 }
             }
+            Focus::Conversation => self.copy_message_body(now),
+        }
+    }
+
+    fn copy_message_body(&mut self, now: Instant) {
+        let Some(body) = self.selected_msg().map(|m| m.text.clone()) else {
+            return;
+        };
+        if body.is_empty() {
+            self.show_toast(ToastKind::Warn, "! message is empty", now);
+            return;
+        }
+        let len = body.chars().count();
+        if self.write_clipboard(&body) {
+            self.show_toast(
+                ToastKind::Ok,
+                format!("✓ Copied message ({len} chars)"),
+                now,
+            );
+        } else {
+            self.show_toast(ToastKind::Error, "✗ clipboard copy failed", now);
+        }
+    }
+
+    fn run_msg_action(&mut self, action: MsgAction, now: Instant) {
+        self.selection.clear();
+        self.focus = Focus::Conversation;
+        self.dirty = true;
+        match action {
+            MsgAction::Copy => self.copy_message_body(now),
+            MsgAction::Reply => self.open_reply_modal(),
+            MsgAction::Delete => self.open_delete_modal(),
         }
     }
 
@@ -912,13 +991,25 @@ impl App {
             return;
         }
 
-        match self.selection.handle_mouse(m) {
+        #[cfg(test)]
+        let outcome = self.selection.handle_mouse_with(m, |bytes| {
+            self.copy_log.push(String::from_utf8_lossy(bytes).into_owned());
+            true
+        });
+        #[cfg(not(test))]
+        let outcome = self.selection.handle_mouse(m);
+
+        match outcome {
             MouseOutcome::Consumed => {
                 self.dirty = true;
             }
             MouseOutcome::Copied(text) => {
                 let len = text.chars().count();
-                self.show_toast(ToastKind::Ok, format!("✓ copied {len} chars"), now);
+                self.show_toast(
+                    ToastKind::Ok,
+                    format!("✓ Copied selection ({len} chars)"),
+                    now,
+                );
             }
             MouseOutcome::Click { col, row } => {
                 self.handle_click(col, row, now);
@@ -941,6 +1032,10 @@ impl App {
     }
 
     fn handle_click(&mut self, col: u16, row: u16, now: Instant) {
+        if let Some(action) = self.frame.msg_action_hits.at(col, row) {
+            self.run_msg_action(action, now);
+            return;
+        }
         if let Some(code) = self.frame.hint_hits.at(col, row) {
             let mods = if code == KeyCode::Char('n') {
                 KeyModifiers::CONTROL
@@ -959,6 +1054,15 @@ impl App {
         if let Some(mi) = self.frame.msg_hits.at(col, row) {
             self.focus = Focus::Conversation;
             self.select_msg(mi);
+            self.dirty = true;
+            return;
+        }
+        let pos = ratatui::layout::Position::new(col, row);
+        if self.frame.left_pane_area.contains(pos) {
+            self.focus = Focus::Threads;
+            self.dirty = true;
+        } else if self.frame.right_pane_area.contains(pos) && self.thread().is_some() {
+            self.focus = Focus::Conversation;
             self.dirty = true;
         }
     }
@@ -1226,14 +1330,37 @@ mod tests {
         app.start_initial_load();
         wait_until_idle(&mut app);
 
+        // Toggle newest-first -> oldest-first from Threads pane too: msg #2 stays selected.
+        app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE), Instant::now());
+        assert!(!app.newest_first);
+        assert_eq!(app.selected_msg_id(), Some(2));
+        assert!(
+            app.toast
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("oldest first"),
+            "{:?}",
+            app.toast
+        );
+
         app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), Instant::now());
         assert_eq!(app.focus, Focus::Conversation);
         assert_eq!(app.selected_msg_id(), Some(2));
 
-        // Toggle newest-first -> chronological: msg #2 stays selected.
+        // Toggle back oldest-first -> newest-first from Conversation pane: msg #2 stays selected.
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE), Instant::now());
-        assert!(!app.newest_first);
+        assert!(app.newest_first);
         assert_eq!(app.selected_msg_id(), Some(2));
+        assert!(
+            app.toast
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("newest first"),
+            "{:?}",
+            app.toast
+        );
 
         // Switch to Threads, move down and back up: msg #2 is restored (and mi never goes OOB).
         app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), Instant::now());
@@ -1243,6 +1370,209 @@ mod tests {
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE), Instant::now());
         assert_eq!(app.ti, 0);
         assert_eq!(app.selected_msg_id(), Some(2));
+    }
+
+    #[test]
+    fn refresh_bubbles_thread_with_new_message_to_top_and_keeps_selection() {
+        let gate = Gate::closed();
+        gate.release();
+        let backend = MockBackend::with_threads(sample_threads(), Arc::clone(&gate));
+        let mut app = App::new(Arc::clone(&backend) as Arc<dyn SmsBackend>);
+        let t0 = Instant::now();
+        app.start_initial_load();
+        wait_until_idle(&mut app);
+        assert_eq!(app.threads[0].number, "10086");
+        assert_eq!(app.threads[1].number, "10010");
+        assert_eq!(app.selected_msg_id(), Some(2));
+
+        // A new message arrives for 10010 (even with unsorted backend output).
+        {
+            let mut threads = backend.threads.lock().unwrap();
+            threads[1].messages.push(Msg {
+                id: 3,
+                number: "10010".into(),
+                ts: "2026-12-01 12:30".into(),
+                text: "incoming update".into(),
+                sent: false,
+            });
+        }
+
+        // Advance past the 15s auto-refresh interval and confirm bubbling + preserved selection.
+        app.tick(t0 + AUTO_REFRESH_INTERVAL + Duration::from_secs(1));
+        wait_until_idle(&mut app);
+        assert_eq!(app.threads[0].number, "10010");
+        assert_eq!(app.threads[1].number, "10086");
+        // Selection stays on the conversation/message the user was reading (10086 / msg #2).
+        assert_eq!(app.thread().unwrap().number, "10086");
+        assert_eq!(app.ti, 1);
+        assert_eq!(app.selected_msg_id(), Some(2));
+
+        // Manual refresh keeps ordering consistent and shows completion toast.
+        app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL), t0 + AUTO_REFRESH_INTERVAL);
+        wait_until_idle(&mut app);
+        assert_eq!(app.threads[0].number, "10010");
+
+        // Sending a reply to 10086 (no timestamp) adds a higher id and bubbles 10086 back to top.
+        {
+            let mut threads = backend.threads.lock().unwrap();
+            threads[0].messages.push(Msg {
+                id: 99,
+                number: "10086".into(),
+                ts: "".into(),
+                text: "reply sent".into(),
+                sent: true,
+            });
+        }
+        app.handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE), t0 + AUTO_REFRESH_INTERVAL);
+        app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE), t0 + AUTO_REFRESH_INTERVAL);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE), t0 + AUTO_REFRESH_INTERVAL);
+        wait_until_idle(&mut app);
+        assert_eq!(app.threads[0].number, "10086");
+        assert_eq!(app.threads[0].messages.last().unwrap().id, 99);
+        assert_eq!(app.ti, 0);
+        assert_eq!(app.selected_msg_id(), Some(2));
+    }
+
+    #[test]
+    fn copy_handles_selection_phone_number_message_body_and_pane_clicks() {
+        let gate = Gate::closed();
+        gate.release();
+        let backend = MockBackend::with_threads(sample_threads(), gate);
+        let mut app = App::new(backend);
+        app.start_initial_load();
+        wait_until_idle(&mut app);
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+        let t0 = Instant::now();
+
+        // 1. Focused on Threads pane: 'y' copies phone number with clear toast.
+        assert_eq!(app.focus, Focus::Threads);
+        app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE), t0);
+        assert_eq!(app.copy_log.last().map(String::as_str), Some("10086"));
+        assert!(
+            app.toast.as_ref().unwrap().text.contains("Copied number: 10086"),
+            "{:?}",
+            app.toast
+        );
+
+        // 2. Clicking empty space inside the right pane focuses Conversation, so 'y' copies body.
+        let right = app.frame.right_pane_area;
+        let click_col = right.x + right.width.saturating_sub(1);
+        let click_row = right.bottom().saturating_sub(1);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: click_col,
+                row: click_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: click_col,
+                row: click_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        assert_eq!(app.focus, Focus::Conversation);
+        app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE), t0);
+        assert_eq!(app.copy_log.last().map(String::as_str), Some("second"));
+        assert!(
+            app.toast.as_ref().unwrap().text.contains("Copied message"),
+            "{:?}",
+            app.toast
+        );
+
+        // 3. Redraw so inline action chips are hit-mapped, then test chip clicks.
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+        let find_chip = |app: &App, target: MsgAction| {
+            let (rect, _) = app
+                .frame
+                .msg_action_hits
+                .iter()
+                .find(|(_, act)| *act == target)
+                .unwrap_or_else(|| panic!("missing chip hit for {target:?}"));
+            (rect.x, rect.y)
+        };
+        let (cx, cy) = find_chip(&app, MsgAction::Copy);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: cx,
+                row: cy,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: cx,
+                row: cy,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+        );
+        assert_eq!(app.copy_log.last().map(String::as_str), Some("second"));
+        assert!(app.toast.as_ref().unwrap().text.contains("Copied message"));
+
+        // Reply chip opens Reply modal.
+        let (rx, ry) = find_chip(&app, MsgAction::Reply);
+        app.handle_click(rx, ry, t0);
+        assert!(matches!(app.modal, Some(ModalState::Reply { .. })));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), t0);
+        assert!(app.modal.is_none());
+
+        // Delete chip opens ConfirmDelete modal.
+        let (dx, dy) = find_chip(&app, MsgAction::Delete);
+        app.handle_click(dx, dy, t0);
+        assert!(matches!(app.modal, Some(ModalState::ConfirmDelete { id: 2, .. })));
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE), t0);
+        assert!(app.modal.is_none());
+
+        // 4. Active mouse selection takes priority over pane focus on 'y'.
+        app.focus = Focus::Threads;
+        term.draw(|f| crate::ui::layout::draw(f, &mut app)).unwrap();
+        let pane = app.frame.right_pane;
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: pane.x,
+            row: pane.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            column: pane.x + 10,
+            row: pane.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.selection.handle_mouse_with(down, |_| true);
+        app.selection.handle_mouse_with(drag, |_| true);
+        let expected = app.selection.selected_text().expect("active selection text");
+        assert!(!expected.is_empty());
+        app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE), t0);
+        assert_eq!(app.copy_log.last().map(String::as_str), Some(expected.as_str()));
+        assert!(
+            app.toast.as_ref().unwrap().text.contains("Copied selection"),
+            "{:?}",
+            app.toast
+        );
+
+        // 5. Clicking "s sort" in the bottom bar toggles sort order from either pane.
+        let (sx, sy) = app
+            .frame
+            .hint_hits
+            .iter()
+            .find(|(_, code)| *code == KeyCode::Char('s'))
+            .map(|(r, _)| (r.x, r.y))
+            .expect("missing bottom bar 's sort' hit target");
+        let before = app.newest_first;
+        app.handle_click(sx, sy, t0);
+        assert_eq!(app.newest_first, !before);
     }
 
     #[test]
