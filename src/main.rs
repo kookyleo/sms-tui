@@ -255,6 +255,30 @@ impl App {
         self.ti = self.ti.min(self.threads.len().saturating_sub(1));
         self.mi = 0;
     }
+    /// Refetch from the modem but keep the current selection (by number / msg id).
+    fn reload_preserving(&mut self) {
+        let number = self.thread().map(|t| t.number.clone());
+        let msg_id = self.selected_msg_id();
+        self.reload();
+        if let Some(n) = &number {
+            if let Some(i) = self.threads.iter().position(|t| &t.number == n) {
+                self.ti = i;
+                if let Some(id) = msg_id {
+                    let t = &self.threads[i];
+                    if let Some(vo) = t.messages.iter().position(|m| m.id == id) {
+                        self.mi = if self.newest_first { t.messages.len() - 1 - vo } else { vo };
+                    } else {
+                        self.mi = self.mi.min(t.messages.len().saturating_sub(1));
+                    }
+                }
+            }
+        }
+    }
+    fn selected_msg_id(&self) -> Option<u32> {
+        let t = self.thread()?;
+        let vo = *view_order(t.messages.len(), self.newest_first).get(self.mi)?;
+        t.messages.get(vo).map(|m| m.id)
+    }
     fn thread(&self) -> Option<&Thread> {
         self.threads.get(self.ti)
     }
@@ -482,9 +506,17 @@ fn run_tui() -> std::io::Result<()> {
     };
     app.reload();
 
+    use std::time::{Duration, Instant};
+    let mut last_fetch = Instant::now();
+
     while !app.quit {
         terminal.draw(|f| draw(f, &mut app))?;
-        if event::poll(std::time::Duration::from_millis(250))? {
+        // periodic refresh so new SMS show up without an action
+        if app.popup == Popup::None && last_fetch.elapsed() >= Duration::from_secs(15) {
+            app.reload_preserving();
+            last_fetch = Instant::now();
+        }
+        if event::poll(Duration::from_millis(250))? {
             if let Event::Key(k) = event::read()? {
                 if k.kind != KeyEventKind::Press {
                     continue;
