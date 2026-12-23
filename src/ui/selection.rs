@@ -16,10 +16,10 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::Line;
 
-use super::palette;
+use super::palette::{self, UiPalette};
 
 /// Result of routing a mouse event through [`PaneSelection`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl PaneSelection {
         }
         let buf = f.buffer_mut();
         let no_color = palette::no_color();
-        let sel_style = Style::default().fg(Color::White).bg(Color::Blue);
+        let sel_style = UiPalette::current().drag_selection_style();
         for rect in self.visible_rects() {
             if rect.is_empty() {
                 continue;
@@ -119,6 +119,7 @@ impl PaneSelection {
                             cell.modifier.toggle(Modifier::REVERSED);
                         } else {
                             cell.set_style(sel_style);
+                            cell.modifier.remove(Modifier::REVERSED);
                         }
                     }
                 }
@@ -369,6 +370,7 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::{Color, Style};
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {
@@ -421,12 +423,14 @@ mod tests {
             assert_eq!(sel.last_copied(), Some("LEFT_AAA\nLEFT_BBB"));
 
             // Redrawing highlights only cells in `left`, never `right`.
+            let pal = UiPalette::current();
             term.draw(|f| {
                 sel.render_overlay(f, &[left, right], true);
             })
             .unwrap();
             let buf = term.backend().buffer();
-            assert_eq!(buf[(5, 0)].bg, Color::Blue);
+            assert_eq!(buf[(5, 0)].fg, pal.drag_sel_fg);
+            assert_eq!(buf[(5, 0)].bg, pal.drag_sel_bg);
             assert_eq!(buf[(12, 0)].bg, Color::Reset);
         });
     }

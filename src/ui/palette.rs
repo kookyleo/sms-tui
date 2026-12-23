@@ -112,6 +112,8 @@ pub struct UiPalette {
     pub sel_sec_fg_inactive: Color,
     pub sel_sent_fg_inactive: Color,
     pub sel_rail_fg_inactive: Color,
+    pub drag_sel_fg: Color,
+    pub drag_sel_bg: Color,
     pub keycap_fg: Color,
     pub keycap_bg: Color,
     pub ok_fg: Color,
@@ -162,6 +164,8 @@ impl UiPalette {
                 sel_sec_fg_inactive: Color::Black,
                 sel_sent_fg_inactive: Color::Black,
                 sel_rail_fg_inactive: Color::Blue,
+                drag_sel_fg: Color::Black,
+                drag_sel_bg: Color::LightCyan,
                 keycap_fg: Color::Reset,
                 keycap_bg: Color::Reset,
                 ok_fg: Color::Green,
@@ -199,6 +203,8 @@ impl UiPalette {
                 sel_sec_fg_inactive: Color::Indexed(250),
                 sel_sent_fg_inactive: Color::Indexed(157),
                 sel_rail_fg_inactive: Color::Indexed(250),
+                drag_sel_fg: Color::Indexed(231),
+                drag_sel_bg: Color::Indexed(24),
                 keycap_fg: Color::Indexed(234),
                 keycap_bg: Color::Indexed(250),
                 ok_fg: Color::Indexed(114),
@@ -233,6 +239,8 @@ impl UiPalette {
                 sel_sec_fg_inactive: Color::Indexed(239),
                 sel_sent_fg_inactive: Color::Indexed(22),
                 sel_rail_fg_inactive: Color::Indexed(239),
+                drag_sel_fg: Color::Indexed(232),
+                drag_sel_bg: Color::Indexed(153),
                 keycap_fg: Color::Indexed(255),
                 keycap_bg: Color::Indexed(238),
                 ok_fg: Color::Indexed(22),
@@ -261,15 +269,17 @@ impl UiPalette {
                 divider: Color::Indexed(240),
                 accent: Color::Indexed(75),
                 sel_fg: Color::Indexed(231),
-                sel_bg: Color::Indexed(24),
+                sel_bg: Color::Indexed(239),
                 sel_sec_fg: Color::Indexed(254),
                 sel_sent_fg: Color::Indexed(194),
-                sel_rail_fg: Color::Indexed(231),
-                sel_fg_inactive: Color::Indexed(255),
-                sel_bg_inactive: Color::Indexed(238),
-                sel_sec_fg_inactive: Color::Indexed(252),
+                sel_rail_fg: Color::Indexed(117),
+                sel_fg_inactive: Color::Indexed(254),
+                sel_bg_inactive: Color::Indexed(237),
+                sel_sec_fg_inactive: Color::Indexed(250),
                 sel_sent_fg_inactive: Color::Indexed(157),
-                sel_rail_fg_inactive: Color::Indexed(252),
+                sel_rail_fg_inactive: Color::Indexed(250),
+                drag_sel_fg: Color::Indexed(232),
+                drag_sel_bg: Color::Indexed(153),
                 keycap_fg: Color::Indexed(234),
                 keycap_bg: Color::Indexed(250),
                 ok_fg: Color::Indexed(114),
@@ -347,6 +357,15 @@ impl UiPalette {
             self.sel_rail_fg
         } else {
             self.sel_rail_fg_inactive
+        }
+    }
+
+    /// High-contrast style for mouse-drag text selection overlays.
+    pub fn drag_selection_style(&self) -> Style {
+        if no_color() {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(self.drag_sel_fg).bg(self.drag_sel_bg)
         }
     }
 
@@ -587,6 +606,14 @@ mod tests {
                             );
                         }
                     }
+                    let drag = pal.drag_selection_style();
+                    let drag_fg = drag.fg.expect("drag selection must set explicit fg");
+                    let drag_bg = drag.bg.expect("drag selection must set explicit bg");
+                    let drag_r = contrast_ratio(drag_fg, drag_bg);
+                    assert!(
+                        drag_r >= 7.0,
+                        "drag selection contrast too low ({drag_r:.2}:1) for is_256={is_256} tone={tone:?}: {drag_fg:?} on {drag_bg:?}"
+                    );
 
                     if is_256 {
                         let chip = pal.chip_style();

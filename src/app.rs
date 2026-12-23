@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::modem::{LoadResult, Msg, SmsBackend, Thread, sort_threads, view_order};
+use crate::modem::{LoadResult, Msg, SmsBackend, Thread, sort_threads};
 use crate::ui::modal::HitMap;
 use crate::ui::selection::{MouseOutcome, PaneSelection};
 #[cfg(not(test))]
@@ -221,7 +221,7 @@ pub struct App {
     pub focus: Focus,
     pub modal: Option<ModalState>,
     pub toast: Option<Toast>,
-    pub newest_first: bool,
+    pub threads_newest_first: bool,
     pub quit: bool,
     pub dirty: bool,
     pub has_loaded: bool,
@@ -249,7 +249,7 @@ impl App {
             focus: Focus::Threads,
             modal: None,
             toast: None,
-            newest_first: true,
+            threads_newest_first: true,
             quit: false,
             dirty: true,
             has_loaded: false,
@@ -289,11 +289,9 @@ impl App {
         self.threads.get(self.ti)
     }
 
-    /// Currently selected message in display order, if any.
+    /// Currently selected message in display order (oldest first), if any.
     pub fn selected_msg(&self) -> Option<&Msg> {
-        let t = self.thread()?;
-        let vo = *view_order(t.messages.len(), self.newest_first).get(self.mi)?;
-        t.messages.get(vo)
+        self.thread()?.messages.get(self.mi)
     }
 
     /// Currently selected message storage id, if any.
@@ -497,13 +495,14 @@ impl App {
         }
     }
 
-    /// Replace threads (re-sorted newest first by latest message time) while
-    /// preserving the selected thread number and message id.
+    /// Replace threads (sorted per `threads_newest_first`, with messages inside
+    /// every thread fixed oldest-first) while preserving the selected thread
+    /// number and message id.
     fn apply_loaded(&mut self, mut loaded: LoadResult) {
         let prev_number = self.thread().map(|t| t.number.clone());
         let prev_msg_id = self.selected_msg_id();
 
-        sort_threads(&mut loaded.threads);
+        sort_threads(&mut loaded.threads, self.threads_newest_first);
         self.modem = Some(loaded.modem);
         self.threads = loaded.threads;
         self.has_loaded = true;
@@ -545,15 +544,12 @@ impl App {
         let target_id = preferred_id.or_else(|| self.last_msg_by_thread.get(&t.number).copied());
         if let Some(id) = target_id {
             if let Some(pos) = t.messages.iter().position(|m| m.id == id) {
-                self.mi = if self.newest_first {
-                    t.messages.len() - 1 - pos
-                } else {
-                    pos
-                };
+                self.mi = pos;
                 return;
             }
         }
-        self.mi = self.mi.min(t.messages.len().saturating_sub(1));
+        // Opening a thread defaults to the newest message at the bottom.
+        self.mi = t.messages.len() - 1;
     }
 
     fn select_thread(&mut self, next_ti: usize) {
@@ -586,12 +582,17 @@ impl App {
         }
     }
 
-    /// Toggle newest-first / chronological order while keeping the selected message.
+    /// Toggle conversation list order (newest-first / oldest-first) while
+    /// keeping the selected conversation and leaving message order fixed oldest-first.
     pub fn toggle_sort(&mut self) {
-        let id = self.selected_msg_id();
-        self.newest_first = !self.newest_first;
-        self.restore_msg_selection(id);
-        self.msg_scroll = 0;
+        let prev_number = self.thread().map(|t| t.number.clone());
+        self.threads_newest_first = !self.threads_newest_first;
+        sort_threads(&mut self.threads, self.threads_newest_first);
+        if let Some(num) = prev_number {
+            if let Some(i) = self.threads.iter().position(|t| t.number == num) {
+                self.ti = i;
+            }
+        }
         self.dirty = true;
     }
 
@@ -631,10 +632,10 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('s')) => {
                 self.toggle_sort();
-                let label = if self.newest_first {
-                    "Messages: newest first ▼"
+                let label = if self.threads_newest_first {
+                    "Conversations: newest ▼"
                 } else {
-                    "Messages: oldest first ▲"
+                    "Conversations: oldest ▲"
                 };
                 self.show_toast(ToastKind::Info, label, now);
             }
@@ -1322,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_toggle_and_thread_switch_preserve_message_selection() {
+    fn sort_toggle_only_reorders_conversations_and_preserves_selection() {
         let gate = Gate::closed();
         gate.release();
         let backend = MockBackend::with_threads(sample_threads(), gate);
@@ -1330,46 +1331,62 @@ mod tests {
         app.start_initial_load();
         wait_until_idle(&mut app);
 
-        // Toggle newest-first -> oldest-first from Threads pane too: msg #2 stays selected.
+        // Initial conversation order is newest-first; opening a thread focuses newest message (at bottom).
+        assert_eq!(app.threads.iter().map(|t| t.number.as_str()).collect::<Vec<_>>(), vec!["10086", "10010"]);
+        assert_eq!(app.thread().unwrap().messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(app.selected_msg_id(), Some(2));
+        assert_eq!(app.mi, 1);
+
+        // Toggle newest-first -> oldest-first from Threads pane: only conversations reorder; 10086 and msg #2 stay selected.
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE), Instant::now());
-        assert!(!app.newest_first);
+        assert!(!app.threads_newest_first);
+        assert_eq!(app.threads.iter().map(|t| t.number.as_str()).collect::<Vec<_>>(), vec!["10010", "10086"]);
+        assert_eq!(app.ti, 1);
+        assert_eq!(app.thread().unwrap().number, "10086");
+        assert_eq!(app.thread().unwrap().messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(app.selected_msg_id(), Some(2));
         assert!(
             app.toast
                 .as_ref()
                 .unwrap()
                 .text
-                .contains("oldest first"),
+                .contains("Conversations: oldest ▲"),
             "{:?}",
             app.toast
         );
 
+        // Focus Conversation pane, move up to older msg #1, and press 's': still only left pane reorders!
         app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), Instant::now());
         assert_eq!(app.focus, Focus::Conversation);
-        assert_eq!(app.selected_msg_id(), Some(2));
+        app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE), Instant::now());
+        assert_eq!(app.selected_msg_id(), Some(1));
+        assert_eq!(app.mi, 0);
 
-        // Toggle back oldest-first -> newest-first from Conversation pane: msg #2 stays selected.
         app.handle_key(key(KeyCode::Char('s'), KeyModifiers::NONE), Instant::now());
-        assert!(app.newest_first);
-        assert_eq!(app.selected_msg_id(), Some(2));
+        assert!(app.threads_newest_first);
+        assert_eq!(app.threads.iter().map(|t| t.number.as_str()).collect::<Vec<_>>(), vec!["10086", "10010"]);
+        assert_eq!(app.ti, 0);
+        assert_eq!(app.thread().unwrap().messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(app.selected_msg_id(), Some(1));
+        assert_eq!(app.mi, 0);
         assert!(
             app.toast
                 .as_ref()
                 .unwrap()
                 .text
-                .contains("newest first"),
+                .contains("Conversations: newest ▼"),
             "{:?}",
             app.toast
         );
 
-        // Switch to Threads, move down and back up: msg #2 is restored (and mi never goes OOB).
+        // Switch to Threads, move down to 10010 and back up to 10086: msg #1 is restored.
         app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE), Instant::now());
         app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE), Instant::now());
         assert_eq!(app.ti, 1);
         assert_eq!(app.selected_msg_id(), Some(10));
         app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE), Instant::now());
         assert_eq!(app.ti, 0);
-        assert_eq!(app.selected_msg_id(), Some(2));
+        assert_eq!(app.selected_msg_id(), Some(1));
     }
 
     #[test]
@@ -1562,7 +1579,7 @@ mod tests {
             app.toast
         );
 
-        // 5. Clicking "s sort" in the bottom bar toggles sort order from either pane.
+        // 5. Clicking "s sort" in the bottom bar toggles conversation list sort order from either pane.
         let (sx, sy) = app
             .frame
             .hint_hits
@@ -1570,9 +1587,9 @@ mod tests {
             .find(|(_, code)| *code == KeyCode::Char('s'))
             .map(|(r, _)| (r.x, r.y))
             .expect("missing bottom bar 's sort' hit target");
-        let before = app.newest_first;
+        let before = app.threads_newest_first;
         app.handle_click(sx, sy, t0);
-        assert_eq!(app.newest_first, !before);
+        assert_eq!(app.threads_newest_first, !before);
     }
 
     #[test]

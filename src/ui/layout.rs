@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Focus, FrameHits, ModalState, MsgAction, NewField, TextInput, ToastKind};
-use crate::modem::{Thread, view_order};
+use crate::modem::{NO_TIME_SHORT_LABEL, NO_TIMESTAMP_LABEL, Thread};
 use crate::ui::modal::{
     self, HINT_SEP, HitMap, Modal, modal_content_styles, modal_content_width, wrapped_hint_hits,
 };
@@ -204,7 +204,12 @@ fn draw_threads_pane(
     };
     let dot = if focused { "● " } else { "  " };
     let title = format!("{dot}Conversations ({})", app.threads.len());
-    render_pane_header(f, header, &title, &["newest ▼", "▼"], title_style, pal);
+    let (sort_label, sort_arrow) = if app.threads_newest_first {
+        ("newest ▼", "▼")
+    } else {
+        ("oldest ▲", "▲")
+    };
+    render_pane_header(f, header, &title, &[sort_label, sort_arrow], title_style, pal);
 
     hits.left_pane = content;
     if content.is_empty() {
@@ -312,7 +317,11 @@ fn format_thread_item(
         .map(|m| {
             let s: String = m.ts.chars().take(16).collect();
             if s.is_empty() {
-                if m.sent { "sent".to_owned() } else { String::new() }
+                if m.sent {
+                    NO_TIME_SHORT_LABEL.to_owned()
+                } else {
+                    String::new()
+                }
             } else {
                 s
             }
@@ -443,20 +452,13 @@ fn draw_conversation_pane(
     let (header, content) = pane_header_area(area);
     let focused = app.focus == Focus::Conversation && app.modal.is_none();
 
-    let (title_left, meta_full, meta_mid, meta_short) = match app.thread() {
+    let (title_left, meta) = match app.thread() {
         Some(t) => {
-            let (order_long, order_short, arrow) = if app.newest_first {
-                ("newest first", "newest", "▼")
-            } else {
-                ("oldest first", "oldest", "▲")
-            };
             let dot = if focused { "● " } else { "  " };
             let noun = if t.messages.len() == 1 { "msg" } else { "msgs" };
             (
                 format!("{dot}{}", t.number),
-                format!("{} {noun} · {order_long} {arrow}", t.messages.len()),
-                format!("{order_short} {arrow}"),
-                arrow.to_owned(),
+                format!("{} {noun}", t.messages.len()),
             )
         }
         None => {
@@ -465,7 +467,7 @@ fn draw_conversation_pane(
             } else {
                 "  No conversation"
             };
-            (text.to_owned(), String::new(), String::new(), String::new())
+            (text.to_owned(), String::new())
         }
     };
     let header_style = if palette::no_color() {
@@ -479,14 +481,7 @@ fn draw_conversation_pane(
     } else {
         Style::default().fg(pal.ink).add_modifier(Modifier::BOLD)
     };
-    render_pane_header(
-        f,
-        header,
-        &title_left,
-        &[&meta_full, &meta_mid, &meta_short],
-        header_style,
-        pal,
-    );
+    render_pane_header(f, header, &title_left, &[&meta], header_style, pal);
 
     hits.right_pane = content;
     if content.is_empty() {
@@ -510,16 +505,14 @@ fn draw_conversation_pane(
     let width = content.width.max(1);
     let body_wrap_w = width.saturating_sub(2).max(1);
     let viewport = usize::from(content.height);
-    let order = view_order(t.messages.len(), app.newest_first);
-    let selected_idx = app.mi.min(order.len().saturating_sub(1));
+    let selected_idx = app.mi.min(t.messages.len().saturating_sub(1));
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut blocks: Vec<(usize, usize)> = Vec::with_capacity(order.len());
-    let mut body_blocks: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+    let mut blocks: Vec<(usize, usize)> = Vec::with_capacity(t.messages.len());
+    let mut body_blocks: Vec<(usize, usize)> = Vec::with_capacity(t.messages.len());
     let mut pending_action_hits: Vec<(usize, u16, u16, MsgAction)> = Vec::new();
 
-    for (display_idx, &vo) in order.iter().enumerate() {
-        let m = &t.messages[vo];
+    for (display_idx, m) in t.messages.iter().enumerate() {
         let is_sel = display_idx == selected_idx;
         let show_sel = is_sel && (focused || !app.threads.is_empty());
         let start = lines.len();
@@ -553,7 +546,7 @@ fn draw_conversation_pane(
         let meta_fg = pal.muted;
 
         let ts_label = if m.ts.is_empty() && m.sent {
-            "sent"
+            NO_TIMESTAMP_LABEL
         } else {
             m.ts.as_str()
         };
@@ -619,13 +612,13 @@ fn draw_conversation_pane(
 
         let end = lines.len();
         blocks.push((start, end));
-        if display_idx + 1 < order.len() {
+        if display_idx + 1 < t.messages.len() {
             lines.push(Line::default());
         }
     }
 
     let total = lines.len();
-    hits.msg_page = (order.len().min(viewport / 3)).max(1);
+    hits.msg_page = (t.messages.len().min(viewport / 3)).max(1);
 
     if let Some(&(sel_start, sel_end)) = blocks.get(selected_idx) {
         let block_h = sel_end.saturating_sub(sel_start);
@@ -778,7 +771,9 @@ fn pad_message_line(
         bg_style = bg_style.add_modifier(text_mod);
     }
 
+    let line_style = line.style;
     for span in &mut line.spans {
+        span.style = line_style.patch(span.style);
         if let Some(bg) = row_bg {
             span.style = span.style.bg(bg);
         }
@@ -911,11 +906,13 @@ fn draw_compact_status_or_hints(f: &mut Frame, app: &App, area: Rect, pal: &UiPa
     false
 }
 
-fn pane_hints(_app: &App) -> (&'static str, &'static str) {
-    (
-        "q quit",
-        "↑/↓ select · Tab pane · s sort · Ctrl-N new · Ctrl-R refresh",
-    )
+fn pane_hints(app: &App) -> (&'static str, &'static str) {
+    let pane = if app.threads_newest_first {
+        "↑/↓ select · Tab pane · s sort newest ▼ · Ctrl-N new · Ctrl-R refresh"
+    } else {
+        "↑/↓ select · Tab pane · s sort oldest ▲ · Ctrl-N new · Ctrl-R refresh"
+    };
+    ("q quit", pane)
 }
 
 fn measure_hint_rows(app: &App, width: u16) -> u16 {
@@ -1135,6 +1132,8 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, modal: &ModalState, pal: &UiPal
             ];
             if !ts.is_empty() {
                 lines.push(Line::styled(ts.clone(), muted));
+            } else if *sent {
+                lines.push(Line::styled(NO_TIMESTAMP_LABEL.to_owned(), muted));
             }
             if !snippet.is_empty() {
                 lines.push(Line::raw(""));
@@ -1255,14 +1254,24 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         app.focus = Focus::Conversation;
-        app.mi = 17; // oldest message at bottom of newest-first list
+        app.mi = 17; // newest message at bottom of fixed oldest-first list
 
         let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
         term.draw(|f| draw(f, &mut app)).unwrap();
         let buf = term.backend().buffer();
         let joined = (0..14).map(|y| row_text(buf, y)).collect::<Vec<_>>().join("\n");
-        assert!(joined.contains("message number 1"), "selected message not scrolled into view:\n{joined}");
+        assert!(joined.contains("message number 18"), "newest message not scrolled into view:\n{joined}");
         assert!(app.msg_scroll > 0);
+
+        // Moving selection back to oldest message scrolls back to top.
+        app.mi = 0;
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let joined_top = (0..14)
+            .map(|y| row_text(term.backend().buffer(), y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_top.contains("message number 1\n") || joined_top.contains("message number 1 "), "oldest message not scrolled into view:\n{joined_top}");
+        assert_eq!(app.msg_scroll, 0);
     }
 
     #[test]
@@ -1295,83 +1304,121 @@ mod tests {
     }
 
     #[test]
-    fn uses_up_down_direction_arrows_and_shows_sort_headers_and_bottom_bar_split() {
+    fn uses_up_down_direction_arrows_and_shows_sort_only_on_conversations_pane() {
         palette::testing::with_no_color(false, || {
             palette::testing::with_palette(true, TerminalTone::Dark, || {
-            let backend = Arc::new(StaticBackend(many_messages(4)));
-            let mut app = App::new(backend);
-            app.start_initial_load();
-            for _ in 0..50 {
-                app.tick(Instant::now());
-                if !app.worker.is_busy() {
-                    break;
+                let mut threads = many_messages(4);
+                // Make the latest sent message lack a timestamp to verify honest fallback labels.
+                threads[0].messages[3].ts.clear();
+                let backend = Arc::new(StaticBackend(threads));
+                let mut app = App::new(backend);
+                app.start_initial_load();
+                for _ in 0..50 {
+                    app.tick(Instant::now());
+                    if !app.worker.is_busy() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            app.focus = Focus::Conversation;
-            let mut term = Terminal::new(TestBackend::new(96, 20)).unwrap();
-            term.draw(|f| draw(f, &mut app)).unwrap();
-            let buf = term.backend().buffer();
-            let rows: Vec<String> = (0..20).map(|y| row_text(buf, y)).collect();
-            let joined = rows.join("\n");
+                app.focus = Focus::Conversation;
+                let mut term = Terminal::new(TestBackend::new(96, 22)).unwrap();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let rows: Vec<String> = (0..22).map(|y| row_text(buf, y)).collect();
+                let joined = rows.join("\n");
 
-            // Direction arrows use ↑/↓, never →/←.
-            assert!(joined.contains("you ↑"), "missing sent arrow:\n{joined}");
-            assert!(joined.contains("↓ sim"), "missing received arrow:\n{joined}");
-            assert!(!joined.contains('→') && !joined.contains('←'), "leftover horizontal arrow:\n{joined}");
+                // Direction arrows use ↑/↓, never →/←.
+                assert!(joined.contains("you ↑"), "missing sent arrow:\n{joined}");
+                assert!(joined.contains("↓ sim"), "missing received arrow:\n{joined}");
+                assert!(!joined.contains('→') && !joined.contains('←'), "leftover horizontal arrow:\n{joined}");
 
-            // Headers show sort direction clearly.
-            assert!(rows[0].contains("newest ▼"), "left header missing sort indicator: {:?}", rows[0]);
-            assert!(rows[0].contains("newest first ▼"), "right header missing sort indicator: {:?}", rows[0]);
+                // Honest fallback for sent SMS without timestamp (never bare "sent").
+                assert!(joined.contains("no timestamp   you ↑"), "missing sent fallback label:\n{joined}");
+                assert!(joined.contains("no time"), "missing compact left-pane fallback label:\n{joined}");
 
-            // Bottom bar holds ONLY global/list-level shortcuts (no message-specific actions).
-            let footer = &rows[19];
-            assert!(footer.contains("q quit"), "{footer:?}");
-            assert!(footer.contains("s sort"), "{footer:?}");
-            assert!(footer.contains("Ctrl-N new"), "{footer:?}");
-            assert!(footer.contains("Ctrl-R refresh"), "{footer:?}");
-            assert!(!footer.contains("r reply"), "message action leaked to footer: {footer:?}");
-            assert!(!footer.contains("Ctrl-D delete"), "message action leaked to footer: {footer:?}");
-            assert!(!footer.contains("y copy"), "message action leaked to footer: {footer:?}");
+                // Left header shows conversation sort direction; right header shows ONLY msg count.
+                let div_x = (0..96)
+                    .find(|&x| buf[(x, 0)].symbol() == "│")
+                    .expect("divider col") as usize;
+                let left_header: String = (0..div_x).map(|x| buf[(x as u16, 0)].symbol()).collect();
+                let right_header: String = ((div_x + 1)..96).map(|x| buf[(x as u16, 0)].symbol()).collect();
+                assert!(left_header.contains("newest ▼"), "left header missing sort indicator: {left_header:?}");
+                assert!(right_header.contains("4 msgs"), "right header missing count: {right_header:?}");
+                assert!(
+                    !right_header.contains("newest")
+                        && !right_header.contains("oldest")
+                        && !right_header.contains('▼')
+                        && !right_header.contains('▲'),
+                    "right header must not show sort indicator: {right_header:?}"
+                );
 
-            // Inline SealCrypt-style chips appear directly under the focused message.
-            let pal = UiPalette::for_env(true, TerminalTone::Dark);
-            assert!(joined.contains(" y copy ") && joined.contains(" r reply ") && joined.contains(" Ctrl-D delete "), "{joined}");
-            let (copy_rect, _) = app
-                .frame
-                .msg_action_hits
-                .iter()
-                .find(|(_, act)| *act == MsgAction::Copy)
-                .expect("copy chip hit");
-            assert_eq!(buf[(copy_rect.x, copy_rect.y)].fg, pal.keycap_fg);
-            assert_eq!(buf[(copy_rect.x, copy_rect.y)].bg, pal.keycap_bg);
+                // Messages inside the right pane are fixed oldest-first (msg 1 above msg 4).
+                let right_pane_text: String = (1..20)
+                    .map(|y| {
+                        ((div_x + 1)..96)
+                            .map(|x| buf[(x as u16, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let pos1 = right_pane_text.find("message number 1").expect("msg 1 visible");
+                let pos4 = right_pane_text.find("message number 4").expect("msg 4 visible");
+                assert!(pos1 < pos4, "messages must be oldest-first:\n{right_pane_text}");
 
-            // Toggle sort order -> right header switches to oldest first ▲.
-            app.toggle_sort();
-            term.draw(|f| draw(f, &mut app)).unwrap();
-            let buf = term.backend().buffer();
-            let header = row_text(buf, 0);
-            assert!(header.contains("oldest first ▲"), "{header:?}");
+                // Bottom bar holds ONLY global/list-level shortcuts and reflects conversation sort direction.
+                let footer = &rows[21];
+                assert!(footer.contains("q quit"), "{footer:?}");
+                assert!(footer.contains("s sort newest ▼"), "{footer:?}");
+                assert!(footer.contains("Ctrl-N new"), "{footer:?}");
+                assert!(footer.contains("Ctrl-R refresh"), "{footer:?}");
+                assert!(!footer.contains("r reply"), "message action leaked to footer: {footer:?}");
+                assert!(!footer.contains("Ctrl-D delete"), "message action leaked to footer: {footer:?}");
+                assert!(!footer.contains("y copy"), "message action leaked to footer: {footer:?}");
 
-            // When Threads pane is focused, inline message chips disappear and selection stays legible.
-            app.focus = Focus::Threads;
-            term.draw(|f| draw(f, &mut app)).unwrap();
-            assert!(app.frame.msg_action_hits.iter().next().is_none());
-            // ConfirmDelete modal also uses ↑/↓ direction arrows.
-            app.modal = Some(ModalState::ConfirmDelete {
-                id: 2,
-                number: "10086".into(),
-                ts: "2026-12-01 10:02".into(),
-                snippet: "hi".into(),
-                sent: true,
-            });
-            term.draw(|f| draw(f, &mut app)).unwrap();
-            let modal_text = (0..20)
-                .map(|y| row_text(term.backend().buffer(), y))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(modal_text.contains("↑ to 10086"), "{modal_text}");
-            assert!(!modal_text.contains('→') && !modal_text.contains('←'), "{modal_text}");
+                // Inline SealCrypt-style chips appear directly under the focused message.
+                let pal = UiPalette::for_env(true, TerminalTone::Dark);
+                assert!(joined.contains(" y copy ") && joined.contains(" r reply ") && joined.contains(" Ctrl-D delete "), "{joined}");
+                let (copy_rect, _) = app
+                    .frame
+                    .msg_action_hits
+                    .iter()
+                    .find(|(_, act)| *act == MsgAction::Copy)
+                    .expect("copy chip hit");
+                assert_eq!(buf[(copy_rect.x, copy_rect.y)].fg, pal.keycap_fg);
+                assert_eq!(buf[(copy_rect.x, copy_rect.y)].bg, pal.keycap_bg);
+
+                // Toggle conversation sort order -> left header & bottom bar switch to oldest ▲; right header stays fixed.
+                app.toggle_sort();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let left_header: String = (0..div_x).map(|x| buf[(x as u16, 0)].symbol()).collect();
+                let right_header: String = ((div_x + 1)..96).map(|x| buf[(x as u16, 0)].symbol()).collect();
+                let footer = row_text(buf, 21);
+                assert!(left_header.contains("oldest ▲"), "{left_header:?}");
+                assert!(footer.contains("s sort oldest ▲"), "{footer:?}");
+                assert!(!right_header.contains('▲') && !right_header.contains('▼'), "{right_header:?}");
+
+                // When Threads pane is focused, inline message chips disappear.
+                app.focus = Focus::Threads;
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                assert!(app.frame.msg_action_hits.iter().next().is_none());
+
+                // ConfirmDelete modal uses ↑/↓ direction arrows and displays no timestamp fallback.
+                app.modal = Some(ModalState::ConfirmDelete {
+                    id: 4,
+                    number: "10086".into(),
+                    ts: String::new(),
+                    snippet: "hi".into(),
+                    sent: true,
+                });
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let modal_text = (0..22)
+                    .map(|y| row_text(term.backend().buffer(), y))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(modal_text.contains("↑ to 10086"), "{modal_text}");
+                assert!(modal_text.contains(NO_TIMESTAMP_LABEL), "{modal_text}");
+                assert!(!modal_text.contains('→') && !modal_text.contains('←'), "{modal_text}");
             });
         });
     }
@@ -1400,13 +1447,16 @@ mod tests {
                         let buf = term.backend().buffer();
                         // Focused left thread item and unfocused right message both use explicit selection bg/fg.
                         let (t_rect, _) = app.frame.thread_hits.iter().next().unwrap();
-                        let (m_rect, _) = app.frame.msg_hits.iter().next().unwrap();
+                        let (m_rect, _) = app.frame.msg_hits.iter().find(|(_, i)| *i == app.mi).unwrap();
                         let t_cell = &buf[(t_rect.x + 2, t_rect.y)];
                         assert_eq!(t_cell.fg, pal.sel_fg);
                         assert_eq!(t_cell.bg, pal.sel_bg);
-                        let m_cell = &buf[(m_rect.x + 2, m_rect.y + 1)];
+                        let m_cell = (m_rect.x + 2..m_rect.right().saturating_sub(2))
+                            .map(|x| &buf[(x, m_rect.y + 1)])
+                            .find(|c| !c.skip && !c.symbol().trim().is_empty())
+                            .expect("non-space body cell");
                         assert_eq!(m_cell.bg, pal.sel_bg_inactive);
-                        assert_ne!(m_cell.fg, pal.muted);
+                        assert_eq!(m_cell.fg, pal.selected_sent_fg(false));
                     });
                 });
             }
@@ -1429,12 +1479,287 @@ mod tests {
                 app.focus = Focus::Conversation;
                 term.draw(|f| draw(f, &mut app)).unwrap();
                 let buf = term.backend().buffer();
-                let (m_rect, _) = app.frame.msg_hits.iter().next().unwrap();
+                let (m_rect, _) = app.frame.msg_hits.iter().find(|(_, i)| *i == app.mi).unwrap();
                 for x in m_rect.x..m_rect.right() {
                     assert!(
                         buf[(x, m_rect.y + 1)].modifier.contains(Modifier::REVERSED),
                         "expected full-width message body reverse at x={x} in NO_COLOR"
                     );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn focused_right_pane_message_and_drag_selection_have_high_contrast_in_all_palettes() {
+        fn xterm_rgb(color: Color) -> Option<(u8, u8, u8)> {
+            let idx = match color {
+                Color::Black => 0,
+                Color::Red => 1,
+                Color::Green => 2,
+                Color::Yellow => 3,
+                Color::Blue => 4,
+                Color::Magenta => 5,
+                Color::Cyan => 6,
+                Color::Gray => 7,
+                Color::DarkGray => 8,
+                Color::LightRed => 9,
+                Color::LightGreen => 10,
+                Color::LightYellow => 11,
+                Color::LightBlue => 12,
+                Color::LightMagenta => 13,
+                Color::LightCyan => 14,
+                Color::White => 15,
+                Color::Indexed(i) => i,
+                _ => return None,
+            };
+            if idx < 16 {
+                const TABLE: [(u8, u8, u8); 16] = [
+                    (0, 0, 0),
+                    (128, 0, 0),
+                    (0, 128, 0),
+                    (128, 128, 0),
+                    (0, 0, 128),
+                    (128, 0, 128),
+                    (0, 128, 128),
+                    (192, 192, 192),
+                    (128, 128, 128),
+                    (255, 0, 0),
+                    (0, 255, 0),
+                    (255, 255, 0),
+                    (0, 0, 255),
+                    (255, 0, 255),
+                    (0, 255, 255),
+                    (255, 255, 255),
+                ];
+                return Some(TABLE[usize::from(idx)]);
+            }
+            if idx < 232 {
+                const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+                let i = usize::from(idx - 16);
+                return Some((STEPS[i / 36], STEPS[(i / 6) % 6], STEPS[i % 6]));
+            }
+            let v = 8 + (idx - 232) * 10;
+            Some((v, v, v))
+        }
+
+        fn ratio_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+            let rel_lum = |(r, g, b): (u8, u8, u8)| {
+                let chan = |c: u8| {
+                    let s = f64::from(c) / 255.0;
+                    if s <= 0.03928 {
+                        s / 12.92
+                    } else {
+                        ((s + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+            };
+            let (l1, l2) = (rel_lum(a), rel_lum(b));
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        let assert_cell_contrast = |buf: &ratatui::buffer::Buffer,
+                                    rect: Rect,
+                                    tone: TerminalTone,
+                                    min_ratio: f64,
+                                    ctx: &str| {
+            let assumed_pairs: &[(Color, Color)] = match tone {
+                TerminalTone::Light => &[(Color::Black, Color::White)],
+                TerminalTone::Dark => &[(Color::White, Color::Black)],
+                // Unknown must remain legible on BOTH light cream and dark terminals.
+                TerminalTone::Unknown => &[
+                    (Color::Black, Color::White),
+                    (Color::White, Color::Black),
+                ],
+            };
+            let mut checked = 0usize;
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    let cell = &buf[(x, y)];
+                    if cell.skip || cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    checked += 1;
+                    assert_ne!(
+                        cell.fg,
+                        Color::Reset,
+                        "{ctx}: Reset fg on cell {:?} at ({x},{y}) with bg={:?}",
+                        cell.symbol(),
+                        cell.bg
+                    );
+                    assert_ne!(
+                        cell.bg,
+                        Color::Reset,
+                        "{ctx}: Reset bg on cell {:?} at ({x},{y}) with fg={:?}",
+                        cell.symbol(),
+                        cell.fg
+                    );
+                    assert!(
+                        !cell.modifier.contains(Modifier::REVERSED),
+                        "{ctx}: unexpected REVERSED at ({x},{y}) in color mode"
+                    );
+                    for &(def_fg, def_bg) in assumed_pairs {
+                        let fg = if cell.fg == Color::Reset { def_fg } else { cell.fg };
+                        let bg = if cell.bg == Color::Reset { def_bg } else { cell.bg };
+                        let r = ratio_rgb(xterm_rgb(fg).unwrap(), xterm_rgb(bg).unwrap());
+                        assert!(
+                            r >= min_ratio,
+                            "{ctx}: contrast {r:.2}:1 < {min_ratio:.1}:1 at ({x},{y}) sym={:?} fg={fg:?} bg={bg:?}",
+                            cell.symbol()
+                        );
+                    }
+                }
+            }
+            assert!(checked > 0, "{ctx}: expected non-space text cells inside {rect:?}");
+        };
+
+        let threads = vec![Thread {
+            number: "+8618001035293".into(),
+            last_id: 2,
+            messages: vec![
+                Msg {
+                    id: 1,
+                    number: "+8618001035293".into(),
+                    ts: "2026-11-14 11:52:20+08".into(),
+                    text: "Incoming body text for contrast check".into(),
+                    sent: false,
+                },
+                Msg {
+                    id: 2,
+                    number: "+8618001035293".into(),
+                    ts: "2026-11-14 11:55:00+08".into(),
+                    text: "Outgoing reply text for contrast check".into(),
+                    sent: true,
+                },
+            ],
+        }];
+
+        for is_256 in [true, false] {
+            for tone in [TerminalTone::Light, TerminalTone::Dark, TerminalTone::Unknown] {
+                palette::testing::with_palette(is_256, tone, || {
+                    palette::testing::with_no_color(false, || {
+                        let mut app = App::new(Arc::new(StaticBackend(threads.clone())));
+                        app.start_initial_load();
+                        for _ in 0..50 {
+                            app.tick(Instant::now());
+                            if !app.worker.is_busy() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        app.focus = Focus::Conversation;
+
+                        for msg_idx in [0usize, 1usize] {
+                            app.mi = msg_idx;
+                            let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+                            term.draw(|f| draw(f, &mut app)).unwrap();
+                            let buf = term.backend().buffer();
+                            let (m_rect, _) = app
+                                .frame
+                                .msg_hits
+                                .iter()
+                                .find(|(_, i)| *i == msg_idx)
+                                .expect("selected message hit");
+                            let is_sent = app.selected_msg().unwrap().sent;
+                            let header_row = m_rect.y;
+                            let body_rect = Rect::new(
+                                m_rect.x + 2,
+                                m_rect.y + 1,
+                                m_rect.width.saturating_sub(4),
+                                m_rect.height.saturating_sub(1),
+                            );
+                            let min_r = if is_sent && is_256 && tone == TerminalTone::Light {
+                                4.5
+                            } else {
+                                7.0
+                            };
+                            assert_cell_contrast(
+                                buf,
+                                body_rect,
+                                tone,
+                                min_r,
+                                &format!("focused body is_256={is_256} tone={tone:?} sent={is_sent}"),
+                            );
+                            // Header must preserve explicit muted fg (never silently dropped to Reset).
+                            let header_cell = (m_rect.x..m_rect.right())
+                                .map(|x| &buf[(x, header_row)])
+                                .find(|c| !c.skip && !c.symbol().trim().is_empty())
+                                .expect("header glyph");
+                            assert_ne!(
+                                header_cell.fg,
+                                Color::Reset,
+                                "header fg dropped for is_256={is_256} tone={tone:?}"
+                            );
+                        }
+
+                        // Mouse-drag selection over both right and left panes must stay >= 7:1.
+                        let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+                        term.draw(|f| draw(f, &mut app)).unwrap();
+                        let panes = [app.frame.left_pane, app.frame.right_pane];
+                        for (pane_name, pane) in [("left", panes[0]), ("right", panes[1])] {
+                            app.selection.resized();
+                            term.draw(|f| draw(f, &mut app)).unwrap();
+                            let down = crossterm::event::MouseEvent {
+                                kind: crossterm::event::MouseEventKind::Down(
+                                    crossterm::event::MouseButton::Left,
+                                ),
+                                column: pane.x,
+                                row: pane.y,
+                                modifiers: crossterm::event::KeyModifiers::NONE,
+                            };
+                            let drag = crossterm::event::MouseEvent {
+                                kind: crossterm::event::MouseEventKind::Drag(
+                                    crossterm::event::MouseButton::Left,
+                                ),
+                                column: pane.x + pane.width.saturating_sub(1),
+                                row: pane.y + 2.min(pane.height.saturating_sub(1)),
+                                modifiers: crossterm::event::KeyModifiers::NONE,
+                            };
+                            app.selection.handle_mouse_with(down, |_| true);
+                            app.selection.handle_mouse_with(drag, |_| true);
+                            term.draw(|f| draw(f, &mut app)).unwrap();
+                            let drag_rect =
+                                Rect::new(pane.x, pane.y, pane.width, 3.min(pane.height));
+                            assert_cell_contrast(
+                                term.backend().buffer(),
+                                drag_rect,
+                                tone,
+                                7.0,
+                                &format!("drag {pane_name} is_256={is_256} tone={tone:?}"),
+                            );
+                        }
+                        app.selection.clear();
+                    });
+                });
+            }
+        }
+
+        // NO_COLOR: focused message body uses REVERSED and strips all explicit colors.
+        palette::testing::with_palette(true, TerminalTone::Unknown, || {
+            palette::testing::with_no_color(true, || {
+                let mut app = App::new(Arc::new(StaticBackend(threads)));
+                app.start_initial_load();
+                for _ in 0..50 {
+                    app.tick(Instant::now());
+                    if !app.worker.is_busy() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                app.focus = Focus::Conversation;
+                let mut term = Terminal::new(TestBackend::new(90, 20)).unwrap();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let (m_rect, _) = app.frame.msg_hits.iter().find(|(_, i)| *i == app.mi).unwrap();
+                for y in (m_rect.y + 1)..m_rect.bottom() {
+                    for x in m_rect.x..m_rect.right() {
+                        let c = &buf[(x, y)];
+                        assert_eq!(c.fg, Color::Reset);
+                        assert_eq!(c.bg, Color::Reset);
+                        assert!(c.modifier.contains(Modifier::REVERSED));
+                    }
                 }
             });
         });
