@@ -288,7 +288,7 @@ fn help_text(app: &App) -> String {
     if app.popup != Popup::None {
         return "Enter send · Esc cancel".into();
     }
-    let common = "Up/Down select · Tab switch pane · q quit";
+    let common = "Up/Down select · Tab switch pane · Ctrl-R refresh · q quit";
     match app.focus {
         Focus::Threads => format!("{common} · Enter/r reply · Ctrl-N new"),
         Focus::Conversation => {
@@ -550,6 +550,11 @@ fn run_tui() -> std::io::Result<()> {
                         if app.focus == Focus::Conversation {
                             app.newest_first = !app.newest_first;
                         }
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('r')) | (KeyModifiers::NONE, KeyCode::F(5)) => {
+                        app.reload_preserving();
+                        app.status = "refreshed".into();
+                        last_fetch = Instant::now();
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
                         if app.focus == Focus::Conversation {
