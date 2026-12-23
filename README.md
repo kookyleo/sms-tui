@@ -41,18 +41,24 @@ sms                    # TUI
 sms --list             # flat message list, newest first
 sms --check            # notify about new SMS (used by systemd units)
 sms --send <num> [text]
+sms --help             # usage
+sms --version          # version
 ```
 
 TUI keys:
 
 | key | action |
 |---|---|
-| Up/Down, `j`/`k` | move within the focused pane |
-| `Tab` | switch between conversation list and thread |
+| Up/Down, `j`/`k`, wheel | move within the focused pane |
+| `PgUp`/`PgDn`, `Home`/`End`, `g`/`G` | page or jump within the focused pane |
+| `Tab` / `Shift-Tab`, Left/Right, `h`/`l` | switch between conversation list and thread |
+| `s` | toggle newest-first / chronological order (thread pane) |
+| `Ctrl-R` / `F5` | manual refresh (runs in background) |
 | `Enter` / `r` | reply popup (to selected conversation) |
-| `Ctrl-N` | new message popup (`<number> <text>`) |
-| `Ctrl-D` | delete selected message (thread pane) |
-| `q` / `Esc` | quit |
+| `Ctrl-N` | new message popup (`To` + `Message` fields) |
+| `Ctrl-D` | delete selected message with confirmation (thread pane) |
+| `y` / mouse drag | copy selected message/number or pane-scoped text |
+| `q` / `Esc` | quit (`Esc` closes popup or clears selection first) |
 
 Background notification units (optional, user scope): see
 `contrib/` for `sms.timer`, `sms.service` and `sms-listener.service`.
